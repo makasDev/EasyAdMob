@@ -173,4 +173,12 @@ Everything below is called as `AdManager.Instance.MethodName(...)`.
 
 ## License
 
-Distributed under the Apache License 2.0. See `LICENSE` for details.
+Licensed under the [Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)](https://creativecommons.org/licenses/by-nc-sa/4.0/) license.
+
+**In plain terms:**
+
+* ✅ **Credit required** — if you use, fork, or modify this package, you must credit **Faris Makaš (makasDev)** and link back to this repository.
+* 🚫 **No commercial use** — you may not make money off this package (no reselling it, no bundling it into a paid asset or commercial product).
+* 🔁 **ShareAlike** — any fork or derivative must be released under these same terms.
+
+See [`LICENSE`](LICENSE) for the full legal code.
