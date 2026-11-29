@@ -14,9 +14,12 @@ namespace EasyAdMob.Editor
     /// All data access goes through <see cref="SerializedProperty"/>. No fields of AdManager are
     /// read or written directly, and the field definitions stay in Runtime/AdManager.cs.
     /// </summary>
+    // Fully qualified: inside namespace EasyAdMob.Editor the bare name "Editor" resolves
+    // to this namespace rather than to the UnityEditor.Editor type, which is a compile
+    // error rather than a warning.
     [CustomEditor(typeof(AdManager))]
     [CanEditMultipleObjects] // multi-editing the other fields via the default inspector is safe
-    public class AdManagerEditor : Editor
+    public class AdManagerEditor : UnityEditor.Editor
     {
         // Must stay in sync with the serialized field on AdManager. It is [HideInInspector] there,
         // so without this editor it would surface as the raw array UI instead of a reorderable list.
