@@ -564,6 +564,16 @@ namespace EasyAdMob
             platform.RequestLoad(format);
         }
 
+        // The backoff-driven retry must NOT go through RequestLoad: that rewinds the
+        // step to zero, which would pin every retry at the first 2s step for as long as
+        // the device keeps failing. A retry that is worth scheduling twice has to climb
+        // the ladder, so it issues the load directly and leaves the step where
+        // ScheduleRetry put it.
+        private void RetryLoad(AdFormat format)
+        {
+            platform.RequestLoad(format);
+        }
+
         private void CancelPendingRetry(AdFormat format)
         {
             int index = (int)format;
@@ -615,7 +625,9 @@ namespace EasyAdMob
                 yield break;
             }
 
-            RequestLoad(format);
+            // RetryLoad, not RequestLoad: see its comment. Going through RequestLoad here
+            // would rewind the backoff and make every retry 2s instead of escalating.
+            RetryLoad(format);
         }
 
         private void StopAllRetries()
