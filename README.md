@@ -177,8 +177,8 @@ Licensed under the [Creative Commons Attribution-NonCommercial-ShareAlike 4.0 In
 
 **In plain terms:**
 
-* ✅ **Credit required** — if you use, fork, or modify this package, you must credit **Faris Makaš (makasDev)** and link back to this repository.
-* 🚫 **No commercial use** — you may not make money off this package (no reselling it, no bundling it into a paid asset or commercial product).
-* 🔁 **ShareAlike** — any fork or derivative must be released under these same terms.
+* **Credit required** — if you use, fork, or modify this package, you must credit **Faris Makaš (makasDev)** and link back to this repository.
+* **No commercial use** — you may not make money off this package (no reselling it, no bundling it into a paid asset or commercial product).
+* **ShareAlike** — any fork or derivative must be released under these same terms.
 
 See [`LICENSE`](LICENSE) for the full legal code.
