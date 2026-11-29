@@ -20,6 +20,11 @@
 * **Project-Wide ID Sync:** Applying IDs updates every `AdManager` across every scene in your Build Settings, not just the one you have open.
 * **Clean Singleton Architecture:** Call ads anywhere in your codebase with `using EasyAdMob;`.
 * **Delegate Rewards:** Lambda/action callbacks to grant in-game items upon ad completion, with readiness checked internally.
+* **Per-format Load Toggles:** Banner, interstitial and rewarded interstitial each have their own `Load...OnStart` switch, so you only pay for the formats you actually use. A switched-off format is never loaded and its `Show...Ad` simply calls `onAdUnavailable`.
+* **Automatic Retry with Exponential Backoff:** A failed load is retried at `2s → 5s → 15s → 60s → 60s…` per format, one pending attempt at a time, and the backoff rewinds on every explicit load.
+* **UMP Consent Flow:** Optional consent gathering before the SDK initializes, so requests are never fired without the consent the user has given.
+* **Rewards Survive Being Killed Mid-Ad:** A reward earned while the app is being backgrounded or closed is parked in `PlayerPrefs` and handed back to you on the next launch via `OnPendingRewardRecovered`.
+* **Editor Simulation:** With the SDK define enabled, play mode walks the whole ad flow (initialise → consent → load → show → reward → close → reload → retry) without a device.
 
 ---
 
@@ -39,6 +44,16 @@ https://github.com/makasdev/EasyAdMob.git
 
 5. Click **Add**.
 
+To follow a specific release rather than the tip of `main`, append a tag:
+
+```bash
+https://github.com/makasdev/EasyAdMob.git#v1.0.2
+```
+
+Branch URLs (like the bare one above) are cached at the commit they resolved to and
+are **not** re-fetched when new upstream commits land — Unity only re-resolves them
+when the package is removed and re-added. Pinning to a tag makes every update
+deliberate: bump the tag, resolve again, done.
 ---
 
 ## Editor Setup
@@ -77,7 +92,7 @@ public class ShopController : MonoBehaviour
 
 ### Handling a missing ad
 
-Every `Show...Ad` method also accepts an optional `onAdUnavailable` callback, in case you want to react when nothing was loaded yet (a fresh load is always queued automatically either way, so a later attempt is more likely to succeed without you doing anything extra):
+Every `Show...Ad` method also accepts an optional `onAdUnavailable` callback, in case you want to react when nothing was loaded yet (for a format that is still enabled, a fresh load is queued automatically either way, so a later attempt is more likely to succeed without you doing anything extra — but see [Per-format Load Toggles](#per-format-load-toggles) below: a format whose toggle is off never gets a load):
 
 ```csharp
 AdManager.Instance.ShowRewardedAd(
@@ -85,11 +100,11 @@ AdManager.Instance.ShowRewardedAd(
     onAdUnavailable: () => Debug.Log("No rewarded ad ready yet - try again in a moment."));
 
 AdManager.Instance.ShowInterstitialAd(
-    onAdUnavailable: () => Debug.Log("No interstitial ready."));
+    onAdUnavailable: () => Debug.Log("No interstitial ready. Loading one for next time."));
 
 AdManager.Instance.ShowRewardedInterstitialAd(
     onRewardSuccess: () => Debug.Log("Granted bonus reward!"),
-    onAdUnavailable: () => Debug.Log("No rewarded interstitial ready."));
+    onAdUnavailable: () => Debug.Log("No rewarded interstitial ready. Loading one for next time."));
 ```
 
 ### Checking readiness ahead of time
@@ -114,7 +129,114 @@ if (AdManager.Instance.IsBannerAdReady())
 }
 ```
 
-If any ad fails to load or fails to actually display once shown, `AdManager` logs a warning with the underlying error message and automatically queues a fresh load, so you don't need to handle retries yourself.
+---
+
+## Per-format Load Toggles
+
+Each ad format has its own serialized switch on the `AdManager` component. The standard rewarded format has no toggle — it has always been loaded unconditionally at startup, and it still is.
+
+| Field | Header | Default | Effect when **off** |
+| --- | --- | --- | --- |
+| `loadBannerOnStart` | Banner Settings | `false` | No banner is loaded at startup. `ShowBannerAd()` fires `onAdUnavailable` and does **not** start a load. |
+| `loadInterstitialOnStart` | Interstitial Settings | `false` | No interstitial is loaded at startup. `ShowInterstitialAd()` fires `onAdUnavailable` and does **not** start a load. |
+| `loadRewardedInterstitialOnStart` | Rewarded Interstitial Settings | `false` | No rewarded interstitial is loaded at startup. `ShowRewardedInterstitialAd()` fires `onAdUnavailable` and does **not** start a load. |
+| *(standard rewarded)* | Rewarded Settings | — | Always loaded at startup, so `ShowRewardedAd()` behaves exactly as before. |
+
+Turn a toggle **on** to have that format loaded and kept warm automatically. Leave it **off** and the format costs nothing: it is never requested at startup, it is never retried after a failure, and any `Show...Ad()` call to it comes straight back through `onAdUnavailable` (and `onRewardSuccess` never fires for the rewarded variants — there is no ad to earn it from).
+
+Every `Load...Ad()` stays public, so a manual preload always overrides a disabled toggle: call `LoadInterstitialAd()` yourself, wait for `OnInterstitialAdLoaded`, and `ShowInterstitialAd()` will show it. The readiness check is deliberately evaluated before the toggle, so an ad that `Is...AdReady()` reports as loaded is always an ad that can be shown.
+
+Example — a game that only wants rewarded ads (this is exactly what the showcase scene ships with):
+
+```csharp
+// Inspector: loadBannerOnStart = false, loadInterstitialOnStart = false,
+//            loadRewardedInterstitialOnStart = false.
+// Start() therefore only loads the standard rewarded ad:
+AdManager.Instance.ShowRewardedAd(
+    onRewardSuccess: () => GrantCoins(100),
+    onAdUnavailable: () => Debug.Log("Rewarded ad still loading."));
+```
+
+---
+
+## Retry with Exponential Backoff
+
+If a load fails, the format's slot stays empty and a retry is scheduled with an exponential backoff of **2s → 5s → 15s → 60s**, then held at 60s for as long as the device keeps failing:
+
+* Each failure logs **one** `Debug.LogWarning` with the SDK's own `error.GetMessage()`. Retries are not logged again, so an offline device produces a single warning per attempt rather than a warning every 60 seconds.
+* There is never more than one pending retry per format, and a retry that fires while the format is already loaded is skipped.
+* The backoff **rewinds to the 2s step** whenever an explicit load happens: at startup, after an ad is shown and closed, and on every manual `Load...Ad()` call — so a fresh request always gets the first step back instead of inheriting whatever hour-long wait an earlier outage reached.
+* Retries are tied to the same `MonoBehaviour` as the singleton, so they survive scene loads, and everything is stopped in `OnDestroy`.
+* A format whose `Load...OnStart` toggle is off is never retried — see above.
+
+---
+
+## Privacy & Consent (UMP)
+
+Set **`useConsentForm`** (header: `Privacy & Consent`, default `false`) to `true` to have `AdManager` gather Google's UMP consent before the SDK initializes:
+
+1. `ConsentInformation.Update(...)` runs first. A consent error is logged as a warning and then **ignored** — ads are never blocked on a consent error.
+2. If consent is required (`ConsentStatus.Required`, or `PrivacyOptionsRequirementStatus.Required`), `ConsentForm.LoadAndShowConsentFormIfRequired(...)` is loaded and shown, and `Start` waits for it to be dismissed.
+3. Only then is `MobileAds.Initialize` called and the first `AdRequest` fired. If `ConsentInformation.CanRequestAds()` is still false, loading is skipped with a warning instead of firing requests without consent — the formats simply stay empty until the next launch, by which point consent has been granted.
+
+Leave it `false` (the default) and nothing UMP-related runs at all, which keeps existing projects behaving exactly as they did before.
+
+In the Editor the flow is simulated and consent is treated as `NotRequired`, so it is never gated (there is no UMP implementation for a device you don't have).
+
+---
+
+## Rewards Survive the App Being Killed Mid-Ad
+
+The reward callback fires while the ad is still on screen, but the reward is only *paid* when the ad closes. That leaves a gap — if the app is suspended, backgrounded or force-closed in between, the player watched an ad and got nothing. To close it, the reward is parked in `PlayerPrefs` the moment it is earned:
+
+| PlayerPrefs key | Written | Value |
+| --- | --- | --- |
+| `EasyAdMob.PendingReward` | Inside the SDK reward callback, with `PlayerPrefs.Save()` | `"Rewarded"` or `"RewardedInterstitial"` |
+
+The exact semantics:
+
+* **Write:** the key is set (and saved) inside the reward callback of `ShowRewardedAd` / `ShowRewardedInterstitialAd`, i.e. while the ad is still on screen. This is deliberately the earliest possible moment, so nothing that happens afterwards can lose the reward.
+* **Clear:** when the ad closes **and** a reward was earned, the caller's `onRewardSuccess` is invoked first and *then* the key is deleted and saved. The order matters — clearing any earlier could drop the reward if the app went away mid-callback, and clearing immediately after keeps the "paid twice" window down to the handful of instructions between the two calls.
+* **Recover:** at startup — before a single ad load is issued, so a reload can't race it — `AdManager` checks the key. If it is set, it deletes and saves it, logs a warning that a reward was earned last session but never paid out, and raises **`OnPendingRewardRecovered`** exactly once per launch. Subscribe to pay it out again.
+
+```csharp
+using EasyAdMob;
+
+public class RewardRecovery : MonoBehaviour
+{
+    private void OnEnable() => AdManager.OnPendingRewardRecovered += GrantPendingReward;
+    private void OnDisable() => AdManager.OnPendingRewardRecovered -= GrantPendingReward;
+
+    private void GrantPendingReward()
+    {
+        // The player watched a rewarded ad in a previous session but the app was
+        // closed before the ad's close handler could settle it. Pay them now.
+        GrantCoins(100);
+    }
+}
+```
+
+The marker behaves identically on the real platform and in the Editor simulation, so you can exercise the whole kill/recover cycle by leaving play mode while a simulated rewarded ad is on screen.
+
+---
+
+## Editor Simulation
+
+When `EASY_ADMOB_GOOGLE_MOBILE_ADS` is defined **and** you are in the Editor, `AdManager` runs a simulated backend instead of the real SDK — no device, Android build or `GoogleMobileAds.Android.dll` needed. Entering play mode walks the entire flow: consent (treated as not required) → initialize → load → readiness → show → reward → close → reload → retry. Only the Google Mobile Ads *calls* are simulated; retry/backoff, consent gating, the pending-reward marker, events, public API and readiness checks are the exact same code the real platform runs.
+
+The simulation reproduces the real SDK's timing semantics, including that the reward callback fires **before** the full-screen ad closes (which is the behaviour the pending-reward design relies on). Simulation steps are logged with an `[EasyAdMob] Editor simulation: ...` prefix so they are easy to spot in the console.
+
+Three serialized knobs live under the `Editor Simulation` header (they are ignored on device builds). They are always present in the Inspector so prefabs can carry them between projects:
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `simulatedLoadDelay` | `0.5` | How long a simulated load takes before `On...AdLoaded` fires. |
+| `simulatedLoadFailureRate` | `0` | Chance a simulated load fails instead (0–1). Default `0` so runs are deterministic; raise it to exercise the failure path and the backoff retry. |
+| `simulatedAdDuration` | `2` | How long a simulated fullscreen ad stays on screen. The reward callback fires part-way through, the close part-way after that. |
+
+`CanShowAd()` in the simulation returns `true` only while the simulated ad is loaded, and a shown ad is consumed exactly like a real one — so `IsRewardedAdReady()` flips back to `false` the moment you call `ShowRewardedAd()`. Banner show/hide works too.
+
+The simulation only activates when the define is set for the **Editor** target. Without it you get the usual "Google Mobile Ads SDK is missing or `EASY_ADMOB_GOOGLE_MOBILE_ADS` symbol is not defined." warning and every `Show...Ad` reports back through `onAdUnavailable`.
 
 ---
 
@@ -126,9 +248,9 @@ Everything below is called as `AdManager.Instance.MethodName(...)`.
 
 | Member | Description |
 | --- | --- |
-| `void LoadBannerAd()` | Loads (or reloads) a banner ad in the background. Called automatically on start and whenever needed, but safe to call manually to pre-load early. |
+| `void LoadBannerAd()` | Loads (or reloads) a banner ad in the background. Called automatically on start only if `loadBannerOnStart` is on, but safe to call manually to pre-load early (which also overrides a disabled toggle). |
 | `bool IsBannerAdReady()` | Returns `true` if a banner has finished loading and is ready to show. |
-| `void ShowBannerAd(Action onAdUnavailable = null)` | Shows the loaded banner. If none is ready yet, starts loading one, invokes `onAdUnavailable` if provided, and does not show anything this call. |
+| `void ShowBannerAd(Action onAdUnavailable = null)` | Shows the loaded banner. If nothing is loaded and `loadBannerOnStart` is on, starts loading one, invokes `onAdUnavailable` if provided, and does not show anything this call. If `loadBannerOnStart` is off and nothing has been loaded manually, only `onAdUnavailable` is invoked. |
 | `void HideBannerAd()` | Hides the banner without destroying it — it can be shown again later with `ShowBannerAd()`. |
 | `void DestroyBannerAd()` | Destroys the current banner entirely. Call `LoadBannerAd()` again to create a new one. |
 | `static event Action OnBannerAdLoaded` | Fires whenever a new banner finishes loading and becomes available — subscribe instead of polling `IsBannerAdReady()` if you want to react the moment it's ready (e.g. to fade it in). |
@@ -137,9 +259,9 @@ Everything below is called as `AdManager.Instance.MethodName(...)`.
 
 | Member | Description |
 | --- | --- |
-| `void LoadInterstitialAd()` | Loads (or reloads) an interstitial ad in the background. Called automatically on start and after each show, but safe to call manually. |
+| `void LoadInterstitialAd()` | Loads (or reloads) an interstitial ad in the background. Called automatically on start and after each show if `loadInterstitialOnStart` is on, but safe to call manually. |
 | `bool IsInterstitialAdReady()` | Returns `true` if an interstitial is loaded and ready to show. |
-| `void ShowInterstitialAd(Action onAdUnavailable = null)` | Shows the interstitial if ready. If not, starts loading one and invokes `onAdUnavailable` if provided. |
+| `void ShowInterstitialAd(Action onAdUnavailable = null)` | Shows the interstitial if ready. If not, starts loading one and invokes `onAdUnavailable` if provided — unless `loadInterstitialOnStart` is off and nothing has been loaded manually, in which case only `onAdUnavailable` is invoked. |
 | `static event Action OnInterstitialAdLoaded` | Fires whenever a new interstitial finishes loading and becomes available. |
 
 ### Rewarded
@@ -155,9 +277,9 @@ Everything below is called as `AdManager.Instance.MethodName(...)`.
 
 | Member | Description |
 | --- | --- |
-| `void LoadRewardedInterstitialAd()` | Loads (or reloads) a rewarded interstitial ad in the background. Called automatically on start and after each show, but safe to call manually. |
+| `void LoadRewardedInterstitialAd()` | Loads (or reloads) a rewarded interstitial ad in the background. Called automatically on start and after each show if `loadRewardedInterstitialOnStart` is on, but safe to call manually. |
 | `bool IsRewardedInterstitialAdReady()` | Returns `true` if a rewarded interstitial is loaded and ready to show. |
-| `void ShowRewardedInterstitialAd(Action onRewardSuccess, Action onAdUnavailable = null)` | Shows the ad if ready and invokes `onRewardSuccess` once the player has earned the reward **and** closed the ad. If not ready, invokes `onAdUnavailable` instead and starts loading a new one. |
+| `void ShowRewardedInterstitialAd(Action onRewardSuccess, Action onAdUnavailable = null)` | Shows the ad if ready and invokes `onRewardSuccess` once the player has earned the reward **and** closed the ad. If not ready, invokes `onAdUnavailable` instead and starts loading a new one — unless `loadRewardedInterstitialOnStart` is off and nothing has been loaded manually, in which case only `onAdUnavailable` is invoked. |
 | `void ShowRewardedInterstitialAd()` | Convenience overload — same as above with no callbacks, for cases where you don't need to know the outcome. |
 | `static event Action OnRewardedInterstitialAdLoaded` | Fires whenever a new rewarded interstitial finishes loading and becomes available. |
 
@@ -167,19 +289,33 @@ Everything below is called as `AdManager.Instance.MethodName(...)`.
 | --- | --- |
 | `static AdManager Instance` | The singleton instance, available anywhere after the `AdManager` GameObject has run `Awake()`. Always use this instead of tracking your own reference. |
 | `static event Action OnAdOpening` / `OnAdClosed` | Fired whenever any fullscreen ad (rewarded, interstitial, rewarded interstitial) opens or closes — subscribe to pause/resume background music or timers while the ad is on screen. |
+| `static event Action OnPendingRewardRecovered` | Fired at most once per launch, during `Start`, before any ad load is issued, when the previous session earned a rewarded-ad reward but was killed before the close handler could settle it. Subscribe to pay the reward out again — see the section above for the exact kill/recover semantics. |
 
-**Notes on rewards:** the reward callback fires only after the ad has actually closed, not the moment the reward is technically earned — this avoids granting rewards, or changing game state, while the ad is still on screen. **Notes on failures:** every `Load...Ad` and `Show...Ad` method logs a warning with the underlying error message if something goes wrong (failed to load, failed to display), and automatically queues a fresh load — you generally don't need to write your own retry logic.
+**Notes on rewards:** the reward callback fires only after the ad has actually closed, not the moment the reward is technically earned — this avoids granting rewards, or changing game state, while the ad is still on screen. **Notes on failures:** every `Load...Ad` and `Show...Ad` method logs a warning with the underlying error message if something goes wrong (failed to load, failed to display), and automatically retries with exponential backoff — you generally don't need to write your own retry logic.
 
 ---
 
 ## License
 
-Licensed under the [Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)](https://creativecommons.org/licenses/by-nc-sa/4.0/) license.
+Licensed under the **EasyAdMob Licence v1.0** — a bespoke licence written for this
+package. See [`LICENSE`](LICENSE) for the full legal code.
 
 **In plain terms:**
 
-* **Credit required** — if you use, fork, or modify this package, you must credit **Faris Makaš (makasDev)** and link back to this repository.
-* **No commercial use** — you may not make money off this package (no reselling it, no bundling it into a paid asset or commercial product).
-* **ShareAlike** — any fork or derivative must be released under these same terms.
+* **Use it in your game — including commercial games — freely.** Bundle it, ship it,
+  and earn money from your game with no credit in the game itself and no obligation
+  on your own code.
+* **Don't make money off the package itself.** Reselling, re-publishing it as a paid
+  asset, bundling it into a paid tool, or paywalling access to it are all forbidden.
+* **Credit survives forking.** If you fork, modify or redistribute the package, you
+  must credit **Faris Makaš (makasDev)** and link back to this repository — the same
+  attribution the previous licence required.
 
-See [`LICENSE`](LICENSE) for the full legal code.
+The distinction the licence turns on is the difference between a **Game** (finished
+content for players, which may be monetised freely) and the **Package** (the tool
+itself, which may not). `LICENSE` §7.2 explicitly rejects any reading that would
+treat a Game as a derivative or impose credit or share-alike on it.
+
+Earlier revisions of this repository shipped under CC BY-NC-SA 4.0; that licence's
+non-commercial clause is what this replaces. See `LICENSE` §7.7 for how the two
+overlap.

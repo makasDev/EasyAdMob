@@ -2,7 +2,8 @@
     "name": "EasyAdMob.Runtime",
     "rootNamespace": "EasyAdMob",
     "references": [
-        "GoogleMobileAds.Core"
+        "GoogleMobileAds.Core",
+        "GoogleMobileAds.Ump"
     ],
     "includePlatforms": [],
     "excludePlatforms": [],

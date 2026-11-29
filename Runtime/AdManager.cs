@@ -4,10 +4,32 @@ using System.Collections;
 
 #if EASY_ADMOB_GOOGLE_MOBILE_ADS
 using GoogleMobileAds.Api;
+using GoogleMobileAds.Ump.Api;
 #endif
 
 namespace EasyAdMob
 {
+    /// <summary>
+    /// Singleton entry point for every ad in the game (banner, interstitial, rewarded,
+    /// rewarded interstitial).
+    ///
+    /// The class is split in two halves on purpose:
+    ///
+    ///  - AdManager itself owns everything that is not platform specific: the public
+    ///    API, the static events, the per-format load toggles, the exponential-backoff
+    ///    retry scheduler, the UMP consent gate, and the PlayerPrefs marker that keeps a
+    ///    rewarded-ad reward from being lost if the app is killed mid-ad.
+    ///
+    ///  - Everything that touches the Google Mobile Ads SDK lives in one of the
+    ///    <see cref="AdPlatform"/> implementations at the bottom of this file, each of
+    ///    which is compiled only for the configuration it belongs to. That way the
+    ///    retry/consent/reward bookkeeping is written exactly once instead of being
+    ///    duplicated behind #if inside every Show...Ad method.
+    ///
+    /// There are three implementations: GoogleMobileAdsAdPlatform (real device builds),
+    /// SimulatedAdPlatform (the Editor, where the SDK's Android half is Editor-disabled
+    /// so no real call could succeed), and UnavailableAdPlatform (no SDK and no define).
+    /// </summary>
     public class AdManager : MonoBehaviour
     {
         public static AdManager Instance { get; private set; }
@@ -23,6 +45,15 @@ namespace EasyAdMob
         public static event Action OnAdOpening;
         public static event Action OnAdClosed;
 
+        // Raised at most once per launch, during Start, BEFORE any ad load is issued,
+        // when the previous session earned a rewarded-ad reward but was killed before
+        // the ad's close handler could settle it (the app went away while the ad was
+        // still on screen). The reward is not lost - the format that earned it is
+        // parked in PlayerPrefs under PendingRewardKey, and this event tells the game
+        // "the player is still owed one". Subscribe here to pay it out again; see
+        // HandleRewardEarned for the write and HandleAdClosed for the clear.
+        public static event Action OnPendingRewardRecovered;
+
         [Header("Banner Settings")]
         [SerializeField] private string bannerAdUnitId = "ca-app-pub-3940256099942544/6300978111"; // Default Test ID
 #if EASY_ADMOB_GOOGLE_MOBILE_ADS
@@ -32,20 +63,72 @@ namespace EasyAdMob
 
         [Header("Interstitial Settings")]
         [SerializeField] private string interstitialAdUnitId = "ca-app-pub-3940256099942544/1033173712"; // Default Test ID
+        [SerializeField] private bool loadInterstitialOnStart = false;
 
         [Header("Rewarded Settings")]
         [SerializeField] private string rewardedAdUnitId = "ca-app-pub-3940256099942544/5224354917"; // Default Test ID
 
         [Header("Rewarded Interstitial Settings")]
         [SerializeField] private string rewardedInterstitialAdUnitId = "ca-app-pub-3940256099942544/5354046379"; // Default Test ID
+        [SerializeField] private bool loadRewardedInterstitialOnStart = false;
 
-#if EASY_ADMOB_GOOGLE_MOBILE_ADS
-        private BannerView bannerView;
-        private bool isBannerAdLoaded;
-        private InterstitialAd interstitialAd;
-        private RewardedAd rewardedAd;
-        private RewardedInterstitialAd rewardedInterstitialAd;
-#endif
+        [Header("Privacy & Consent")]
+        // Off by default so existing projects behave exactly as before. When on (and
+        // the SDK define is set for a real platform) Start gathers UMP consent before
+        // the SDK is initialized and refuses to fire the first request while
+        // ConsentInformation.CanRequestAds() is false. Ignored in the Editor, where the
+        // flow is simulated and consent is treated as NotRequired.
+        [SerializeField] private bool useConsentForm = false;
+
+        [Header("Editor Simulation (ignored on device)")]
+        // These three only do anything while EASY_ADMOB_GOOGLE_MOBILE_ADS is defined
+        // for the Editor target - see SimulatedAdPlatform. They are always visible in
+        // the Inspector so a prefab can carry them between projects, but a device
+        // build never reads them.
+        [SerializeField] private float simulatedLoadDelay = 0.5f;
+        [SerializeField, Range(0f, 1f)] private float simulatedLoadFailureRate = 0f;
+        [SerializeField] private float simulatedAdDuration = 2f;
+
+        // PlayerPrefs key holding the format that earned a reward but was never paid
+        // out because the app died while the ad was still on screen. Written inside the
+        // SDK's reward callback (so it survives anything that happens next) and deleted
+        // once the caller's reward callback has run on close. The game-side consumer
+        // only ever needs to know the key and OnPendingRewardRecovered.
+        private const string PendingRewardKey = "EasyAdMob.PendingReward";
+        private const string PendingRewardRewardedValue = "Rewarded";
+        private const string PendingRewardRewardedInterstitialValue = "RewardedInterstitial";
+
+        // Exponential backoff used when a load fails: 2s -> 5s -> 15s -> 60s, then held
+        // at 60s for as long as the device keeps failing. Rewound to the first step by
+        // every explicit load (startup, the post-show reload, or a manual Load...Ad
+        // call) so a fresh request always starts with a 2s retry rather than inheriting
+        // whatever the last outage left behind.
+        private static readonly float[] RetryBackoffSteps = { 2f, 5f, 15f, 60f };
+
+        // Internal identifier for the four formats. Deliberately private: the public
+        // API stays name-based (LoadRewardedAd, ShowBannerAd, ...) exactly as it always
+        // was, this only keeps the shared control flow from being four copy-pasted
+        // blocks.
+        private enum AdFormat { Banner, Interstitial, Rewarded, RewardedInterstitial }
+
+        private const int AdFormatCount = 4;
+
+        // The only seam between this class and the platform-specific SDK calls; see the
+        // implementations at the bottom of the file. Never null after Awake.
+        private AdPlatform platform;
+
+        // One retry timer per format, plus the backoff step that format is currently
+        // on. Because each entry is a single coroutine and ScheduleRetry bails out when
+        // one is already pending, a format can never end up with two in-flight retries,
+        // however often it fails.
+        private readonly Coroutine[] pendingRetryCoroutines = new Coroutine[AdFormatCount];
+        private readonly int[] retryBackoffStep = new int[AdFormatCount];
+
+        // The fullscreen ad that is currently on screen, if any. Only one can exist at
+        // a time (Show consumes the ad object), so a single slot is enough to remember
+        // which callbacks this attempt owes the caller - which keeps the reward/close
+        // bookkeeping in one place instead of per format.
+        private FullscreenShowRequest activeShow;
 
         private void Awake()
         {
@@ -57,76 +140,108 @@ namespace EasyAdMob
 
             Instance = this;
             DontDestroyOnLoad(gameObject);
+
+#if EASY_ADMOB_GOOGLE_MOBILE_ADS && UNITY_EDITOR
+            // The Android half of the Google Mobile Ads SDK is Editor-disabled, so no
+            // real SDK call can succeed in play mode. Everything below still walks the
+            // real control flow (consent -> initialize -> load -> show -> reward ->
+            // close -> reload -> retry), just against a simulated backend that
+            // reproduces the SDK's timing semantics.
+            platform = new SimulatedAdPlatform(
+                this,
+                simulatedLoadDelay,
+                simulatedLoadFailureRate,
+                simulatedAdDuration);
+            Debug.Log("[EasyAdMob] Editor simulation: EASY_ADMOB_GOOGLE_MOBILE_ADS is defined for the Editor target, so ads are SIMULATED - no real Google Mobile Ads API call runs in play mode. Timings come from the 'Editor Simulation' fields on this component.");
+#elif EASY_ADMOB_GOOGLE_MOBILE_ADS
+            platform = new GoogleMobileAdsAdPlatform(
+                bannerAdUnitId,
+                interstitialAdUnitId,
+                rewardedAdUnitId,
+                rewardedInterstitialAdUnitId,
+                bannerPosition);
+#else
+            // No SDK (or the define symbol is off): the public API still exists and
+            // still answers callers, it just never has anything to hand over.
+            platform = new UnavailableAdPlatform();
+#endif
+
+            platform.LoadSucceeded += HandleAdLoaded;
+            platform.LoadFailed += HandleAdLoadFailed;
+            platform.AdOpened += HandleAdOpened;
+            platform.AdClosed += HandleAdClosed;
+            platform.RewardEarned += HandleRewardEarned;
+            platform.ShowFailed += HandleAdShowFailed;
         }
 
         private IEnumerator Start()
         {
-#if EASY_ADMOB_GOOGLE_MOBILE_ADS
-            bool initialized = false;
-            MobileAds.Initialize((InitializationStatus initStatus) => { initialized = true; });
+            // Deliberately the very first thing Start does. A reward earned in a
+            // previous session but never paid out has to be surfaced before any ad load
+            // is issued - otherwise a startup load could settle and reload underneath
+            // the recovery, and the game would have no way to tell whether it still
+            // owes the player something.
+            RecoverPendingReward();
 
-            yield return new WaitUntil(() => initialized);
+            if (!platform.IsAvailable)
+            {
+                Debug.LogWarning("[EasyAdMob] Google Mobile Ads SDK is missing or EASY_ADMOB_GOOGLE_MOBILE_ADS symbol is not defined.");
+                yield break;
+            }
 
+            // Consent has to be resolved before the SDK initializes: initializing can
+            // already put the SDK in a state where it starts making requests, and
+            // Google's guidance is to have consent settled by then, not after.
+            if (useConsentForm)
+            {
+                yield return GatherConsent();
+
+                // Never fire a request we are not allowed to fire. Skipping the loads
+                // entirely (rather than letting them fail or, worse, succeed) keeps the
+                // consent decision honest; the formats simply stay empty until the next
+                // launch, by which point consent has been granted.
+                if (!CanRequestAds())
+                {
+                    Debug.LogWarning("[AdManager] ConsentInformation.CanRequestAds() returned false - skipping ad loading instead of firing requests without consent.");
+                    yield break;
+                }
+            }
+
+            yield return platform.Initialize();
+
+            // Every format is loaded only when its own toggle is on, so an unticked
+            // format costs nothing at startup and never becomes ready on its own (its
+            // Show...Ad then reports back through onAdUnavailable instead - see
+            // ReportFormatDisabled). The standard rewarded format has no toggle and has
+            // been loaded unconditionally, so it stays that way.
             if (loadBannerOnStart)
             {
                 LoadBannerAd();
             }
 
+            if (loadInterstitialOnStart)
+            {
+                LoadInterstitialAd();
+            }
+
             LoadRewardedAd();
-            LoadInterstitialAd();
-            LoadRewardedInterstitialAd();
-#else
-            Debug.LogWarning("[EasyAdMob] Google Mobile Ads SDK is missing or EASY_ADMOB_GOOGLE_MOBILE_ADS symbol is not defined.");
-            yield break;
-#endif
+
+            if (loadRewardedInterstitialOnStart)
+            {
+                LoadRewardedInterstitialAd();
+            }
         }
 
         // ===================== BANNER ADS =====================
 
         public void LoadBannerAd()
         {
-#if EASY_ADMOB_GOOGLE_MOBILE_ADS
-            DestroyBannerAd();
-            isBannerAdLoaded = false;
-
-            int deviceWidth = MobileAds.Utils.GetDeviceSafeWidth();
-
-            AdSize adSize =
-                AdSize.GetCurrentOrientationAnchoredAdaptiveBannerAdSizeWithWidth(deviceWidth);
-
-            bannerView = new BannerView(
-                bannerAdUnitId,
-                adSize,
-                bannerPosition
-            );
-
-            bannerView.OnBannerAdLoaded += () =>
-            {
-                isBannerAdLoaded = true;
-                Debug.Log("[AdManager] Banner loaded successfully.");
-                OnBannerAdLoaded?.Invoke();
-            };
-
-            bannerView.OnBannerAdLoadFailed += (LoadAdError error) =>
-            {
-                isBannerAdLoaded = false;
-                Debug.LogWarning(
-                    $"[AdManager] Banner ad failed to load: {error?.GetMessage() ?? "unknown error"}"
-                );
-            };
-
-            AdRequest request = new AdRequest();
-            bannerView.LoadAd(request);
-#endif
+            RequestLoad(AdFormat.Banner);
         }
 
         public bool IsBannerAdReady()
         {
-#if EASY_ADMOB_GOOGLE_MOBILE_ADS
-            return bannerView != null && isBannerAdLoaded;
-#else
-            return false;
-#endif
+            return platform.IsLoaded(AdFormat.Banner);
         }
 
         // Banner loading is asynchronous (BannerView.LoadAd fires OnBannerAdLoaded/
@@ -136,72 +251,56 @@ namespace EasyAdMob
         // caller know via onAdUnavailable so they aren't left silently waiting; the banner
         // will still appear once loaded if the caller calls ShowBannerAd() again, or you can
         // subscribe to IsBannerAdReady() polling / your own loaded-state UI as needed.
+        //
+        // One extra case: if the format is disabled (loadBannerOnStart is off) and
+        // nothing has been loaded for it, the call stops dead - no load is kicked off and
+        // onAdUnavailable is the only thing that happens. See ReportFormatDisabled.
+        //
+        // Readiness is checked before the toggle on purpose: a manual LoadBannerAd()
+        // preload still wins, so an ad that is loaded is always an ad that can be
+        // shown, and the two never disagree.
         public void ShowBannerAd(Action onAdUnavailable = null)
         {
-#if EASY_ADMOB_GOOGLE_MOBILE_ADS
             if (IsBannerAdReady())
             {
-                bannerView.Show();
+                platform.ShowBanner();
+                return;
             }
-            else
+
+            if (!IsFormatEnabled(AdFormat.Banner))
             {
-                Debug.LogWarning("[AdManager] ShowBannerAd called but no banner ad was loaded yet. Loading one now.");
-                onAdUnavailable?.Invoke();
-                LoadBannerAd();
+                ReportFormatDisabled(AdFormat.Banner, onAdUnavailable);
+                return;
             }
-#else
+
+            Debug.LogWarning("[AdManager] ShowBannerAd called but no banner ad was loaded yet. Loading one now.");
             onAdUnavailable?.Invoke();
-#endif
+            LoadBannerAd();
         }
 
         public void HideBannerAd()
         {
-#if EASY_ADMOB_GOOGLE_MOBILE_ADS
-            bannerView?.Hide();
-#endif
+            platform.HideBanner();
         }
 
         public void DestroyBannerAd()
         {
-#if EASY_ADMOB_GOOGLE_MOBILE_ADS
-            if (bannerView != null)
-            {
-                bannerView.Destroy();
-                bannerView = null;
-                isBannerAdLoaded = false;
-            }
-#endif
+            // Destroying also drops any in-flight load for this format, so a destroyed
+            // banner can never be resurrected by a callback that was still running.
+            CancelPendingRetry(AdFormat.Banner);
+            platform.DestroyBanner();
         }
 
         // ===================== REWARDED ADS (Standard) =====================
 
         public void LoadRewardedAd()
         {
-#if EASY_ADMOB_GOOGLE_MOBILE_ADS
-            AdRequest request = new AdRequest();
-            RewardedAd.Load(rewardedAdUnitId, request, (RewardedAd ad, LoadAdError error) =>
-            {
-                if (error != null || ad == null)
-                {
-                    rewardedAd = null;
-                    Debug.LogWarning($"[AdManager] Rewarded ad failed to load: {error?.GetMessage() ?? "unknown error"}");
-                    return;
-                }
-
-                rewardedAd = ad;
-                OnRewardedAdLoaded?.Invoke();
-                rewardedAd.OnAdFullScreenContentClosed += () => LoadRewardedAd();
-            });
-#endif
+            RequestLoad(AdFormat.Rewarded);
         }
 
         public bool IsRewardedAdReady()
         {
-#if EASY_ADMOB_GOOGLE_MOBILE_ADS
-            return rewardedAd != null && rewardedAd.CanShowAd();
-#else
-            return false;
-#endif
+            return platform.CanShow(AdFormat.Rewarded);
         }
 
         // NOTE: onRewardSuccess is now invoked from OnAdFullScreenContentClosed,
@@ -218,42 +317,15 @@ namespace EasyAdMob
         // instead of onRewardSuccess (silently doing nothing here would leave the
         // caller with no way to know the reward never happened), and a fresh ad
         // load is kicked off in the background either way.
+        //
+        // The standard rewarded format is the one format with no load...OnStart
+        // toggle: it has always been loaded unconditionally at startup, so unlike the
+        // other three it has nothing to gate on here.
         public void ShowRewardedAd(Action onRewardSuccess, Action onAdUnavailable = null)
         {
-#if EASY_ADMOB_GOOGLE_MOBILE_ADS
-            if (IsRewardedAdReady())
+            if (platform.CanShow(AdFormat.Rewarded))
             {
-                bool rewardGranted = false;
-                RewardedAd adToShow = rewardedAd;
-
-                adToShow.OnAdFullScreenContentOpened += () => OnAdOpening?.Invoke();
-                adToShow.OnAdFullScreenContentClosed += () =>
-                {
-                    OnAdClosed?.Invoke();
-                    if (rewardGranted)
-                    {
-                        onRewardSuccess?.Invoke();
-                    }
-                };
-
-                // If the ad fails to actually open (rare - e.g. a network blip between load and
-                // show), OnAdFullScreenContentClosed never fires for this attempt, so without
-                // this handler onRewardSuccess/onAdUnavailable would simply never be called and
-                // the caller would be left hanging with no callback and no error. Per Google's
-                // own samples, the correct response is to surface it and load a fresh ad.
-                adToShow.OnAdFullScreenContentFailed += (AdError error) =>
-                {
-                    Debug.LogWarning($"[AdManager] Rewarded ad failed to show: {error?.GetMessage() ?? "unknown error"}");
-                    onAdUnavailable?.Invoke();
-                    LoadRewardedAd();
-                };
-
-                adToShow.Show((Reward reward) =>
-                {
-                    Debug.Log($"[AdManager] Reward earned: {reward.Type}");
-                    rewardGranted = true; // record it, act on close instead
-                });
-                rewardedAd = null;
+                ShowFullscreen(AdFormat.Rewarded, onRewardSuccess, onAdUnavailable);
             }
             else
             {
@@ -261,40 +333,18 @@ namespace EasyAdMob
                 onAdUnavailable?.Invoke();
                 LoadRewardedAd();
             }
-#else
-            onAdUnavailable?.Invoke();
-#endif
         }
 
         // ===================== REWARDED INTERSTITIAL ADS =====================
 
         public void LoadRewardedInterstitialAd()
         {
-#if EASY_ADMOB_GOOGLE_MOBILE_ADS
-            AdRequest request = new AdRequest();
-            RewardedInterstitialAd.Load(rewardedInterstitialAdUnitId, request, (RewardedInterstitialAd ad, LoadAdError error) =>
-            {
-                if (error != null || ad == null)
-                {
-                    rewardedInterstitialAd = null;
-                    Debug.LogWarning($"[AdManager] Rewarded interstitial ad failed to load: {error?.GetMessage() ?? "unknown error"}");
-                    return;
-                }
-
-                rewardedInterstitialAd = ad;
-                OnRewardedInterstitialAdLoaded?.Invoke();
-                rewardedInterstitialAd.OnAdFullScreenContentClosed += () => LoadRewardedInterstitialAd();
-            });
-#endif
+            RequestLoad(AdFormat.RewardedInterstitial);
         }
 
         public bool IsRewardedInterstitialAdReady()
         {
-#if EASY_ADMOB_GOOGLE_MOBILE_ADS
-            return rewardedInterstitialAd != null && rewardedInterstitialAd.CanShowAd();
-#else
-            return false;
-#endif
+            return platform.CanShow(AdFormat.RewardedInterstitial);
         }
 
         // Same fix as ShowRewardedAd: gate onRewardSuccess on OnAdFullScreenContentClosed
@@ -302,35 +352,15 @@ namespace EasyAdMob
         // ShowRewardedAd - see its comment for why onAdUnavailable exists.
         public void ShowRewardedInterstitialAd(Action onRewardSuccess, Action onAdUnavailable = null)
         {
-#if EASY_ADMOB_GOOGLE_MOBILE_ADS
-            if (IsRewardedInterstitialAdReady())
+            if (platform.CanShow(AdFormat.RewardedInterstitial))
             {
-                bool rewardGranted = false;
-                RewardedInterstitialAd adToShow = rewardedInterstitialAd;
-
-                adToShow.OnAdFullScreenContentOpened += () => OnAdOpening?.Invoke();
-                adToShow.OnAdFullScreenContentClosed += () =>
-                {
-                    OnAdClosed?.Invoke();
-                    if (rewardGranted)
-                    {
-                        onRewardSuccess?.Invoke();
-                    }
-                };
-
-                // See ShowRewardedAd for why this handler exists.
-                adToShow.OnAdFullScreenContentFailed += (AdError error) =>
-                {
-                    Debug.LogWarning($"[AdManager] Rewarded interstitial ad failed to show: {error?.GetMessage() ?? "unknown error"}");
-                    onAdUnavailable?.Invoke();
-                    LoadRewardedInterstitialAd();
-                };
-
-                adToShow.Show((Reward reward) =>
-                {
-                    rewardGranted = true;
-                });
-                rewardedInterstitialAd = null;
+                ShowFullscreen(AdFormat.RewardedInterstitial, onRewardSuccess, onAdUnavailable);
+            }
+            else if (!IsFormatEnabled(AdFormat.RewardedInterstitial))
+            {
+                // Deliberately after the readiness check (see ShowBannerAd): a manual
+                // LoadRewardedInterstitialAd() preload still gets shown.
+                ReportFormatDisabled(AdFormat.RewardedInterstitial, onAdUnavailable);
             }
             else
             {
@@ -338,9 +368,6 @@ namespace EasyAdMob
                 onAdUnavailable?.Invoke();
                 LoadRewardedInterstitialAd();
             }
-#else
-            onAdUnavailable?.Invoke();
-#endif
         }
 
         public void ShowRewardedInterstitialAd() => ShowRewardedInterstitialAd(null, null);
@@ -349,54 +376,24 @@ namespace EasyAdMob
 
         public void LoadInterstitialAd()
         {
-#if EASY_ADMOB_GOOGLE_MOBILE_ADS
-            AdRequest request = new AdRequest();
-            InterstitialAd.Load(interstitialAdUnitId, request, (InterstitialAd ad, LoadAdError error) =>
-            {
-                if (error != null || ad == null)
-                {
-                    interstitialAd = null;
-                    Debug.LogWarning($"[AdManager] Interstitial ad failed to load: {error?.GetMessage() ?? "unknown error"}");
-                    return;
-                }
-
-                interstitialAd = ad;
-                OnInterstitialAdLoaded?.Invoke();
-                interstitialAd.OnAdFullScreenContentClosed += () => LoadInterstitialAd();
-            });
-#endif
+            RequestLoad(AdFormat.Interstitial);
         }
 
         public bool IsInterstitialAdReady()
         {
-#if EASY_ADMOB_GOOGLE_MOBILE_ADS
-            return interstitialAd != null && interstitialAd.CanShowAd();
-#else
-            return false;
-#endif
+            return platform.CanShow(AdFormat.Interstitial);
         }
 
         public void ShowInterstitialAd(Action onAdUnavailable = null)
         {
-#if EASY_ADMOB_GOOGLE_MOBILE_ADS
-            if (IsInterstitialAdReady())
+            if (platform.CanShow(AdFormat.Interstitial))
             {
-                InterstitialAd adToShow = interstitialAd;
-
-                adToShow.OnAdFullScreenContentOpened += () => OnAdOpening?.Invoke();
-                adToShow.OnAdFullScreenContentClosed += () => OnAdClosed?.Invoke();
-
-                // See ShowRewardedAd for why this handler exists - if Show() fails to actually
-                // open, this is the only signal the caller gets that nothing happened.
-                adToShow.OnAdFullScreenContentFailed += (AdError error) =>
-                {
-                    Debug.LogWarning($"[AdManager] Interstitial ad failed to show: {error?.GetMessage() ?? "unknown error"}");
-                    onAdUnavailable?.Invoke();
-                    LoadInterstitialAd();
-                };
-
-                adToShow.Show();
-                interstitialAd = null;
+                ShowFullscreen(AdFormat.Interstitial, null, onAdUnavailable);
+            }
+            else if (!IsFormatEnabled(AdFormat.Interstitial))
+            {
+                // See ShowBannerAd for why the readiness check comes first.
+                ReportFormatDisabled(AdFormat.Interstitial, onAdUnavailable);
             }
             else
             {
@@ -404,19 +401,944 @@ namespace EasyAdMob
                 onAdUnavailable?.Invoke();
                 LoadInterstitialAd();
             }
-#else
+        }
+
+        // ===================== SHARED SHOW / LOAD PLUMBING =====================
+        // Everything below this line is the control flow that used to be duplicated
+        // inside each Show...Ad method, now written once and driven by whichever
+        // AdPlatform implementation is active.
+
+        // Reports back through onAdUnavailable for a format whose load...OnStart toggle is
+        // off, and does NOT kick off a load. A disabled format is never loaded at startup,
+        // so nothing is (or ever will be) available for it, and loading here would
+        // silently resurrect a format the developer deliberately switched off - plus
+        // start a retry loop for it. Only reached when nothing is loaded: callers get
+        // this instead of a show, which is how they learn nothing is coming.
+        private void ReportFormatDisabled(AdFormat format, Action onAdUnavailable)
+        {
+            Debug.LogWarning(
+                $"[AdManager] Show{FormatSuffix(format)} called but 'Load {FormatSuffix(format)} On Start' is off, " +
+                $"so {FormatSuffix(format)} ads are never loaded and there is nothing to show. " +
+                $"Tick the toggle in the AdManager inspector, or call Load{FormatSuffix(format)}Ad() yourself to preload one."
+            );
             onAdUnavailable?.Invoke();
+        }
+
+        // Hands the ad to the platform and parks the caller's callbacks so the reward
+        // and close handlers know who to pay and who to notify.
+        private void ShowFullscreen(AdFormat format, Action onRewardSuccess, Action onAdUnavailable)
+        {
+            activeShow = new FullscreenShowRequest
+            {
+                Format = format,
+                OnRewardSuccess = onRewardSuccess,
+                OnAdUnavailable = onAdUnavailable,
+                RewardGranted = false
+            };
+
+            platform.ShowFullscreen(format);
+        }
+
+        private void HandleAdOpened(AdFormat format)
+        {
+            Debug.Log($"[AdManager] {FormatSuffix(format)} ad is on screen.");
+            OnAdOpening?.Invoke();
+        }
+
+        // Fired by the SDK's own reward callback, i.e. while the ad is still on screen
+        // and before it closes. The reward itself is deliberately NOT paid out here
+        // (see the ShowRewardedAd comment) - what happens instead is bookkeeping that
+        // survives the process dying right now: the format that earned it is parked in
+        // PlayerPrefs and saved immediately, so the next launch can pay it back out
+        // through OnPendingRewardRecovered.
+        private void HandleRewardEarned(AdFormat format)
+        {
+            Debug.Log($"[AdManager] Reward earned from the {FormatSuffix(format)} ad - held until the ad closes.");
+
+            PlayerPrefs.SetString(PendingRewardKey, PendingRewardValue(format));
+            PlayerPrefs.Save();
+
+            if (activeShow != null)
+            {
+                activeShow.RewardGranted = true;
+            }
+        }
+
+        // Fired when any fullscreen ad closes. This is where the caller's reward is
+        // finally paid, and where the pending-reward marker is cleared.
+        private void HandleAdClosed(AdFormat format)
+        {
+            OnAdClosed?.Invoke();
+
+            FullscreenShowRequest request = activeShow;
+            activeShow = null;
+
+            if (request != null && request.RewardGranted)
+            {
+                // Settle the caller first, then clear the marker. Clearing any earlier
+                // would lose the reward outright if the app went away mid-callback, and
+                // clearing immediately after keeps the double-payment window down to the
+                // handful of instructions between the two calls.
+                request.OnRewardSuccess?.Invoke();
+
+                PlayerPrefs.DeleteKey(PendingRewardKey);
+                PlayerPrefs.Save();
+            }
+
+            // Whatever the outcome, top the slot back up so the next show is likely to
+            // be ready immediately.
+            RequestLoad(format);
+        }
+
+        // If the ad failed to actually open, the closed handler above will never run
+        // for this attempt, so the caller's onAdUnavailable is invoked from here
+        // instead (mirrors what the old per-format code did).
+        private void HandleAdShowFailed(AdFormat format, string message)
+        {
+            Debug.LogWarning($"[AdManager] {FormatSuffix(format)} ad failed to show: {message}");
+
+            FullscreenShowRequest request = activeShow;
+            activeShow = null;
+            request?.OnAdUnavailable?.Invoke();
+
+            RequestLoad(format);
+        }
+
+        private void HandleAdLoaded(AdFormat format)
+        {
+            // A filled slot means any pending retry is pointless - cancel it, so a
+            // format can never hold a live ad and a retry timer at the same time. The
+            // backoff also rewinds here, so the next failure starts from 2s rather than
+            // inheriting whatever step an earlier outage reached.
+            CancelPendingRetry(format);
+            retryBackoffStep[(int)format] = 0;
+
+            if (format == AdFormat.Banner)
+            {
+                Debug.Log("[AdManager] Banner loaded successfully.");
+            }
+
+            switch (format)
+            {
+                case AdFormat.Banner:
+                    OnBannerAdLoaded?.Invoke();
+                    break;
+                case AdFormat.Interstitial:
+                    OnInterstitialAdLoaded?.Invoke();
+                    break;
+                case AdFormat.Rewarded:
+                    OnRewardedAdLoaded?.Invoke();
+                    break;
+                default:
+                    OnRewardedInterstitialAdLoaded?.Invoke();
+                    break;
+            }
+        }
+
+        private void HandleAdLoadFailed(AdFormat format, string message)
+        {
+            // One warning per failure, carrying the SDK's own message. The retries that
+            // follow are logged with Debug.Log instead: a warning every time a
+            // backoff-fired load failed would spam the console every 60s for as long as
+            // the device stays offline.
+            Debug.LogWarning($"[AdManager] {FormatSuffix(format)} ad failed to load: {message}");
+
+            if (!IsFormatEnabled(format))
+            {
+                // The developer switched this format off, so no automatic retry is
+                // scheduled for it - its Show...Ad already reports back through
+                // onAdUnavailable, which is how a caller learns nothing is coming.
+                return;
+            }
+
+            ScheduleRetry(format);
+        }
+
+        // The single place that asks the platform for an ad. Every path funnels through
+        // here - startup, post-show reload, post-failure backoff, manual Load...Ad - so
+        // an explicit request always rewinds the backoff to its first step.
+        private void RequestLoad(AdFormat format)
+        {
+            CancelPendingRetry(format);
+            retryBackoffStep[(int)format] = 0;
+            platform.RequestLoad(format);
+        }
+
+        private void CancelPendingRetry(AdFormat format)
+        {
+            int index = (int)format;
+            Coroutine routine = pendingRetryCoroutines[index];
+            if (routine == null)
+            {
+                return;
+            }
+
+            StopCoroutine(routine);
+            pendingRetryCoroutines[index] = null;
+        }
+
+        private void ScheduleRetry(AdFormat format)
+        {
+            int index = (int)format;
+
+            // Never more than one pending retry per format, whatever the failure rate.
+            if (pendingRetryCoroutines[index] != null)
+            {
+                return;
+            }
+
+            float delay = RetryBackoffSteps[Mathf.Min(retryBackoffStep[index], RetryBackoffSteps.Length - 1)];
+
+            // Advance (and clamp) the step before sleeping, so the step described is the
+            // one that will be used after this sleep ends.
+            retryBackoffStep[index] = Mathf.Min(retryBackoffStep[index] + 1, RetryBackoffSteps.Length);
+
+            pendingRetryCoroutines[index] = StartCoroutine(RetryAfterBackoff(format, delay));
+        }
+
+        private IEnumerator RetryAfterBackoff(AdFormat format, float delay)
+        {
+            // Realtime rather than scaled: a paused game (timeScale 0) shouldn't stretch
+            // a 2s backoff into something absurd. The coroutine belongs to this
+            // DontDestroyOnLoad component, so it survives scene loads and is torn down
+            // in OnDestroy along with everything else.
+            yield return new WaitForSecondsRealtime(delay);
+
+            pendingRetryCoroutines[(int)format] = null;
+
+            Debug.Log($"[AdManager] Retrying {FormatSuffix(format)} load after {delay}s backoff.");
+
+            // Re-check the toggle: it is a serialized field and can be flipped by
+            // another script while the game is running.
+            if (!IsFormatEnabled(format))
+            {
+                yield break;
+            }
+
+            RequestLoad(format);
+        }
+
+        private void StopAllRetries()
+        {
+            for (int i = 0; i < AdFormatCount; i++)
+            {
+                pendingRetryCoroutines[i] = null;
+            }
+
+            StopAllCoroutines();
+        }
+
+        // ===================== PENDING REWARD RECOVERY =====================
+
+        // Reads (and clears) the marker left behind by a session that earned a reward
+        // but never got to pay it out, and tells the game about it exactly once per
+        // launch - the key is deleted before the event is raised, so even a second call
+        // in the same launch would be a no-op.
+        private void RecoverPendingReward()
+        {
+            if (!PlayerPrefs.HasKey(PendingRewardKey))
+            {
+                return;
+            }
+
+            string format = PlayerPrefs.GetString(PendingRewardKey, string.Empty);
+            PlayerPrefs.DeleteKey(PendingRewardKey);
+            PlayerPrefs.Save();
+
+            Debug.LogWarning(
+                $"[AdManager] A reward earned in the previous session ({format}) was never paid out because the app was closed before the ad's close handler ran - recovering it now via OnPendingRewardRecovered."
+            );
+            OnPendingRewardRecovered?.Invoke();
+        }
+
+        private static string PendingRewardValue(AdFormat format)
+        {
+            return format == AdFormat.Rewarded
+                ? PendingRewardRewardedValue
+                : PendingRewardRewardedInterstitialValue;
+        }
+
+        // ===================== CONSENT (UMP) =====================
+
+        // Gathers consent before the SDK initializes. A consent error is logged and
+        // then ignored: ads are never blocked on a consent failure, only on a
+        // CanRequestAds() that explicitly says no.
+        private IEnumerator GatherConsent()
+        {
+#if EASY_ADMOB_GOOGLE_MOBILE_ADS && !UNITY_EDITOR
+            Debug.Log("[AdManager] Gathering consent (UMP) before initializing the SDK.");
+
+            bool consentInfoUpdated = false;
+            ConsentInformation.Update(new ConsentRequestParameters(), (FormError error) =>
+            {
+                if (error != null)
+                {
+                    Debug.LogWarning(
+                        $"[AdManager] ConsentInformation.Update failed: {error.Message} - continuing anyway so ads are never blocked by a consent error."
+                    );
+                }
+
+                consentInfoUpdated = true;
+            });
+
+            yield return new WaitUntil(() => consentInfoUpdated);
+
+            if (ConsentInformation.ConsentStatus == ConsentStatus.Required
+                || ConsentInformation.PrivacyOptionsRequirementStatus == PrivacyOptionsRequirementStatus.Required)
+            {
+                Debug.Log("[AdManager] Consent is required - loading and showing the consent form.");
+
+                bool consentFormDismissed = false;
+                ConsentForm.LoadAndShowConsentFormIfRequired((FormError error) =>
+                {
+                    if (error != null)
+                    {
+                        Debug.LogWarning(
+                            $"[AdManager] Consent form error: {error.Message} - continuing anyway so ads are never blocked by a consent error."
+                        );
+                    }
+
+                    consentFormDismissed = true;
+                });
+
+                yield return new WaitUntil(() => consentFormDismissed);
+            }
+            else
+            {
+                Debug.Log("[AdManager] Consent is not required on this device.");
+            }
+#else
+            // Under UNITY_EDITOR the flow is simulated and must never be gated on
+            // consent - there is no UMP implementation for a device we don't have, so
+            // pretending otherwise would just block the whole simulated path.
+            Debug.Log("[EasyAdMob] Editor simulation: consent treated as NotRequired, no UMP call is made.");
+            yield break;
 #endif
+        }
+
+        // Whether the first AdRequest may be fired at all. Simulated path is always
+        // allowed through (there is nothing real to be non-compliant about); the real
+        // path defers to the UMP answer gathered above.
+        private bool CanRequestAds()
+        {
+#if EASY_ADMOB_GOOGLE_MOBILE_ADS && !UNITY_EDITOR
+            return ConsentInformation.CanRequestAds();
+#else
+            return true;
+#endif
+        }
+
+        // ===================== FORMAT HELPERS =====================
+
+        // Whether this format is allowed to be (and stay) loaded on its own. It doubles
+        // as the retry gate: a disabled format never auto-retries either.
+        private bool IsFormatEnabled(AdFormat format)
+        {
+            switch (format)
+            {
+                case AdFormat.Banner:
+                    return loadBannerOnStart;
+                case AdFormat.Interstitial:
+                    return loadInterstitialOnStart;
+                case AdFormat.RewardedInterstitial:
+                    return loadRewardedInterstitialOnStart;
+                default:
+                    // The standard rewarded format has no toggle - it has always been
+                    // loaded unconditionally at startup.
+                    return true;
+            }
+        }
+
+        private static string FormatSuffix(AdFormat format)
+        {
+            switch (format)
+            {
+                case AdFormat.Banner:
+                    return "Banner";
+                case AdFormat.Interstitial:
+                    return "Interstitial";
+                case AdFormat.Rewarded:
+                    return "Rewarded";
+                default:
+                    return "RewardedInterstitial";
+            }
         }
 
         private void OnDestroy()
         {
-#if EASY_ADMOB_GOOGLE_MOBILE_ADS
-            DestroyBannerAd();
-            rewardedAd?.Destroy();
-            interstitialAd?.Destroy();
-            rewardedInterstitialAd?.Destroy();
-#endif
+            // Stop every timer owned by this component: the backoff retries here, plus
+            // whatever the simulated backend started on this same component. Leaving a
+            // retry running on a destroyed manager would resurrect a singleton that no
+            // longer exists.
+            StopAllRetries();
+
+            // Guarded because OnDestroy also runs when the component was never enabled
+            // (so Awake never built a platform).
+            platform?.TearDown();
+
+            if (Instance == this)
+            {
+                Instance = null;
+            }
         }
+
+        /// <summary>
+        /// Callbacks owed to the caller by the fullscreen ad that is currently up. Kept
+        /// in one slot because the SDK only ever allows a single fullscreen ad at a
+        /// time (Show consumes the ad object), which is exactly why the reward-gating
+        /// and settle-on-close logic can live in AdManager instead of being re-attached
+        /// to every ad object.
+        /// </summary>
+        private sealed class FullscreenShowRequest
+        {
+            public AdFormat Format;
+            public Action OnRewardSuccess;
+            public Action OnAdUnavailable;
+            public bool RewardGranted;
+        }
+
+        /// <summary>
+        /// The platform seam. Everything in here is a raw operation plus the raw
+        /// callbacks the SDK hands back; retries, consent gating, reward settling, the
+        /// public API and the events all live in AdManager exactly once.
+        /// </summary>
+        private abstract class AdPlatform
+        {
+            // False only for UnavailableAdPlatform, which is how Start knows to log the
+            // familiar "SDK missing / symbol not defined" warning and give up.
+            public abstract bool IsAvailable { get; }
+
+            // Resolves SDK initialization. Returns an enumerator so the coroutine can
+            // park on the SDK's own init callback without AdManager having to know how
+            // that callback is signalled.
+            public abstract IEnumerator Initialize();
+
+            public abstract void RequestLoad(AdFormat format);
+
+            // Loaded-but-not-necessarily-showable (the banner uses this; a loaded
+            // banner stays "loaded" while hidden).
+            public abstract bool IsLoaded(AdFormat format);
+
+            // Loaded AND showable right now.
+            public abstract bool CanShow(AdFormat format);
+
+            public abstract void ShowBanner();
+            public abstract void HideBanner();
+            public abstract void DestroyBanner();
+
+            // Starts showing a fullscreen ad. Implementations consume the ad object
+            // exactly like the real SDK does once Show() has been called.
+            public abstract void ShowFullscreen(AdFormat format);
+
+            // Release every native/SDK object without touching the managed callbacks.
+            public abstract void TearDown();
+
+            public event Action<AdFormat> LoadSucceeded;
+            public event Action<AdFormat, string> LoadFailed;
+            public event Action<AdFormat> AdOpened;
+            public event Action<AdFormat> AdClosed;
+
+            // The SDK's own reward callback, i.e. it fires while the ad is still on
+            // screen. AdManager parks the reward here and pays it on close.
+            public event Action<AdFormat> RewardEarned;
+
+            public event Action<AdFormat, string> ShowFailed;
+
+            // Events may only be raised from the type that declares them, so the
+            // implementations go through these one-line helpers instead of touching the
+            // events directly.
+            protected void RaiseLoadSucceeded(AdFormat format) => LoadSucceeded?.Invoke(format);
+
+            protected void RaiseLoadFailed(AdFormat format, string message) => LoadFailed?.Invoke(format, message);
+
+            protected void RaiseAdOpened(AdFormat format) => AdOpened?.Invoke(format);
+
+            protected void RaiseAdClosed(AdFormat format) => AdClosed?.Invoke(format);
+
+            protected void RaiseRewardEarned(AdFormat format) => RewardEarned?.Invoke(format);
+
+            protected void RaiseShowFailed(AdFormat format, string message) => ShowFailed?.Invoke(format, message);
+        }
+
+#if EASY_ADMOB_GOOGLE_MOBILE_ADS && UNITY_EDITOR
+        /// <summary>
+        /// Editor-only stand-in for the Google Mobile Ads SDK. The Android plugin that
+        /// implements the real API is Editor-disabled, so entering play mode with the
+        /// SDK define set used to do nothing but log a warning; this backend instead
+        /// reproduces the whole flow (initialize -> load -> readiness -> show ->
+        /// reward -> close -> reload -> retry) with the SDK's timing semantics, so the
+        /// showcase scene and a game's ad-gated flow can be exercised with no device.
+        ///
+        /// It is compiled only for the Editor, so a device build can never accidentally
+        /// ship it, and it never calls into GoogleMobileAds.Api at all.
+        /// </summary>
+        private sealed class SimulatedAdPlatform : AdPlatform
+        {
+            // Where inside the simulated fullscreen ad the reward callback fires. The
+            // real SDK rewards the player a moment before the ad is dismissed, and both
+            // the pending-reward design and the existing reward-gating comments rely on
+            // that ordering, so the simulation reproduces it rather than firing reward
+            // and close in the same frame.
+            private const float RewardCallbackFraction = 0.6f;
+
+            private readonly MonoBehaviour host;
+            private readonly float loadDelay;
+            private readonly float failureRate;
+            private readonly float duration;
+
+            private readonly bool[] loaded = new bool[AdFormatCount];
+            private readonly Coroutine[] pendingLoads = new Coroutine[AdFormatCount];
+            private Coroutine pendingShow;
+
+            public SimulatedAdPlatform(MonoBehaviour host, float loadDelay, float failureRate, float duration)
+            {
+                this.host = host;
+                this.loadDelay = loadDelay;
+                this.failureRate = failureRate;
+                this.duration = duration;
+            }
+
+            public override bool IsAvailable => true;
+
+            public override IEnumerator Initialize()
+            {
+                Debug.Log("[EasyAdMob] Editor simulation: MobileAds.Initialize skipped - the SDK's Android implementation is Editor-disabled, so nothing is really initialized.");
+                yield return null;
+            }
+
+            public override void RequestLoad(AdFormat format)
+            {
+                StopPendingLoad(format);
+                loaded[(int)format] = false;
+
+                pendingLoads[(int)format] = host.StartCoroutine(SimulateLoad(format));
+            }
+
+            private IEnumerator SimulateLoad(AdFormat format)
+            {
+                yield return new WaitForSecondsRealtime(loadDelay);
+
+                pendingLoads[(int)format] = null;
+
+                // Deterministic by default (rate 0), but a non-zero rate exercises the
+                // same failure path - and therefore the backoff retry - as a real
+                // network error.
+                if (failureRate > 0f && UnityEngine.Random.value < failureRate)
+                {
+                    Debug.Log($"[EasyAdMob] Editor simulation: {FormatSuffix(format)} load forced to fail (failure rate {failureRate:P0}).");
+                    RaiseLoadFailed(format, $"simulated load failure (failure rate {failureRate:P0}).");
+                    yield break;
+                }
+
+                loaded[(int)format] = true;
+                Debug.Log($"[EasyAdMob] Editor simulation: {FormatSuffix(format)} ad loaded after {loadDelay:F2}s.");
+                RaiseLoadSucceeded(format);
+            }
+
+            public override bool IsLoaded(AdFormat format)
+            {
+                return loaded[(int)format];
+            }
+
+            public override bool CanShow(AdFormat format)
+            {
+                // Same contract as the real SDK: an ad can only be shown once, from the
+                // moment it is loaded until the moment Show() consumes it.
+                return loaded[(int)format];
+            }
+
+            public override void ShowBanner()
+            {
+                Debug.Log("[EasyAdMob] Editor simulation: banner shown.");
+            }
+
+            public override void HideBanner()
+            {
+                Debug.Log("[EasyAdMob] Editor simulation: banner hidden.");
+            }
+
+            public override void DestroyBanner()
+            {
+                StopPendingLoad(AdFormat.Banner);
+                loaded[(int)AdFormat.Banner] = false;
+            }
+
+            public override void ShowFullscreen(AdFormat format)
+            {
+                // Consume the ad, exactly like the real SDK dropping its reference the
+                // instant Show() is called.
+                loaded[(int)format] = false;
+
+                RaiseAdOpened(format);
+
+                pendingShow = host.StartCoroutine(SimulateFullscreen(format));
+            }
+
+            private IEnumerator SimulateFullscreen(AdFormat format)
+            {
+                float rewardAt = duration * RewardCallbackFraction;
+
+                yield return new WaitForSecondsRealtime(rewardAt);
+                RaiseRewardEarned(format);
+
+                yield return new WaitForSecondsRealtime(duration - rewardAt);
+                pendingShow = null;
+
+                Debug.Log($"[EasyAdMob] Editor simulation: {FormatSuffix(format)} ad closed after {duration:F2}s on screen.");
+                RaiseAdClosed(format);
+            }
+
+            public override void TearDown()
+            {
+                for (int i = 0; i < AdFormatCount; i++)
+                {
+                    StopPendingLoad((AdFormat)i);
+                    loaded[i] = false;
+                }
+
+                if (pendingShow != null)
+                {
+                    host.StopCoroutine(pendingShow);
+                    pendingShow = null;
+                }
+            }
+
+            private void StopPendingLoad(AdFormat format)
+            {
+                int index = (int)format;
+                Coroutine routine = pendingLoads[index];
+                if (routine == null)
+                {
+                    return;
+                }
+
+                host.StopCoroutine(routine);
+                pendingLoads[index] = null;
+            }
+        }
+#endif
+
+#if EASY_ADMOB_GOOGLE_MOBILE_ADS && !UNITY_EDITOR
+        /// <summary>
+        /// The real thing: Google Mobile Ads on a device build. Compiled only when the
+        /// SDK define is present AND we are not in the Editor, because every call in
+        /// here would fail in play mode (the Android half of the SDK is
+        /// Editor-disabled) - that is what SimulatedAdPlatform is for.
+        ///
+        /// It also deliberately never attaches bookkeeping: it reports raw SDK events
+        /// up to AdManager, which owns the retries, the reward gating and the reloading.
+        /// </summary>
+        private sealed class GoogleMobileAdsAdPlatform : AdPlatform
+        {
+            private readonly string bannerAdUnitId;
+            private readonly string interstitialAdUnitId;
+            private readonly string rewardedAdUnitId;
+            private readonly string rewardedInterstitialAdUnitId;
+            private readonly AdPosition bannerPosition;
+
+            private BannerView bannerView;
+            private bool bannerLoaded;
+            private InterstitialAd interstitialAd;
+            private RewardedAd rewardedAd;
+            private RewardedInterstitialAd rewardedInterstitialAd;
+
+            public GoogleMobileAdsAdPlatform(
+                string bannerAdUnitId,
+                string interstitialAdUnitId,
+                string rewardedAdUnitId,
+                string rewardedInterstitialAdUnitId,
+                AdPosition bannerPosition)
+            {
+                this.bannerAdUnitId = bannerAdUnitId;
+                this.interstitialAdUnitId = interstitialAdUnitId;
+                this.rewardedAdUnitId = rewardedAdUnitId;
+                this.rewardedInterstitialAdUnitId = rewardedInterstitialAdUnitId;
+                this.bannerPosition = bannerPosition;
+            }
+
+            public override bool IsAvailable => true;
+
+            public override IEnumerator Initialize()
+            {
+                bool initialized = false;
+                MobileAds.Initialize((InitializationStatus initStatus) => { initialized = true; });
+
+                yield return new WaitUntil(() => initialized);
+            }
+
+            public override void RequestLoad(AdFormat format)
+            {
+                switch (format)
+                {
+                    case AdFormat.Banner:
+                        LoadBanner();
+                        break;
+                    case AdFormat.Interstitial:
+                        LoadInterstitial();
+                        break;
+                    case AdFormat.Rewarded:
+                        LoadRewarded();
+                        break;
+                    default:
+                        LoadRewardedInterstitial();
+                        break;
+                }
+            }
+
+            private void LoadBanner()
+            {
+                // A reload always rebuilds the BannerView from scratch, so a stale view
+                // can never linger behind a failed attempt.
+                DestroyBanner();
+
+                int deviceWidth = MobileAds.Utils.GetDeviceSafeWidth();
+
+                AdSize adSize =
+                    AdSize.GetCurrentOrientationAnchoredAdaptiveBannerAdSizeWithWidth(deviceWidth);
+
+                bannerView = new BannerView(
+                    bannerAdUnitId,
+                    adSize,
+                    bannerPosition
+                );
+
+                bannerView.OnBannerAdLoaded += () =>
+                {
+                    bannerLoaded = true;
+                    RaiseLoadSucceeded(AdFormat.Banner);
+                };
+
+                bannerView.OnBannerAdLoadFailed += (LoadAdError error) =>
+                {
+                    bannerLoaded = false;
+                    RaiseLoadFailed(AdFormat.Banner, error?.GetMessage() ?? "unknown error");
+                };
+
+                bannerView.LoadAd(new AdRequest());
+            }
+
+            private void LoadInterstitial()
+            {
+                InterstitialAd.Load(interstitialAdUnitId, new AdRequest(), (InterstitialAd ad, LoadAdError error) =>
+                {
+                    if (error != null || ad == null)
+                    {
+                        interstitialAd = null;
+                        RaiseLoadFailed(AdFormat.Interstitial, error?.GetMessage() ?? "unknown error");
+                        return;
+                    }
+
+                    interstitialAd = ad;
+                    AttachFullscreenCallbacks(ad, AdFormat.Interstitial);
+                    RaiseLoadSucceeded(AdFormat.Interstitial);
+                });
+            }
+
+            private void LoadRewarded()
+            {
+                RewardedAd.Load(rewardedAdUnitId, new AdRequest(), (RewardedAd ad, LoadAdError error) =>
+                {
+                    if (error != null || ad == null)
+                    {
+                        rewardedAd = null;
+                        RaiseLoadFailed(AdFormat.Rewarded, error?.GetMessage() ?? "unknown error");
+                        return;
+                    }
+
+                    rewardedAd = ad;
+                    AttachFullscreenCallbacks(ad, AdFormat.Rewarded);
+                    RaiseLoadSucceeded(AdFormat.Rewarded);
+                });
+            }
+
+            private void LoadRewardedInterstitial()
+            {
+                RewardedInterstitialAd.Load(rewardedInterstitialAdUnitId, new AdRequest(), (RewardedInterstitialAd ad, LoadAdError error) =>
+                {
+                    if (error != null || ad == null)
+                    {
+                        rewardedInterstitialAd = null;
+                        RaiseLoadFailed(AdFormat.RewardedInterstitial, error?.GetMessage() ?? "unknown error");
+                        return;
+                    }
+
+                    rewardedInterstitialAd = ad;
+                    AttachFullscreenCallbacks(ad, AdFormat.RewardedInterstitial);
+                    RaiseLoadSucceeded(AdFormat.RewardedInterstitial);
+                });
+            }
+
+            // Attached at load time rather than at show time so the events can't be
+            // missed by a show that happens immediately after the load callback.
+            private void AttachFullscreenCallbacks(InterstitialAd ad, AdFormat format)
+            {
+                ad.OnAdFullScreenContentOpened += () => RaiseAdOpened(format);
+                ad.OnAdFullScreenContentClosed += () => RaiseAdClosed(format);
+                ad.OnAdFullScreenContentFailed += (AdError error) =>
+                    RaiseShowFailed(format, error?.GetMessage() ?? "unknown error");
+            }
+
+            private void AttachFullscreenCallbacks(RewardedAd ad, AdFormat format)
+            {
+                ad.OnAdFullScreenContentOpened += () => RaiseAdOpened(format);
+                ad.OnAdFullScreenContentClosed += () => RaiseAdClosed(format);
+                ad.OnAdFullScreenContentFailed += (AdError error) =>
+                    RaiseShowFailed(format, error?.GetMessage() ?? "unknown error");
+            }
+
+            private void AttachFullscreenCallbacks(RewardedInterstitialAd ad, AdFormat format)
+            {
+                ad.OnAdFullScreenContentOpened += () => RaiseAdOpened(format);
+                ad.OnAdFullScreenContentClosed += () => RaiseAdClosed(format);
+                ad.OnAdFullScreenContentFailed += (AdError error) =>
+                    RaiseShowFailed(format, error?.GetMessage() ?? "unknown error");
+            }
+
+            public override bool IsLoaded(AdFormat format)
+            {
+                switch (format)
+                {
+                    case AdFormat.Banner:
+                        return bannerView != null && bannerLoaded;
+                    case AdFormat.Interstitial:
+                        return interstitialAd != null;
+                    case AdFormat.Rewarded:
+                        return rewardedAd != null;
+                    default:
+                        return rewardedInterstitialAd != null;
+                }
+            }
+
+            public override bool CanShow(AdFormat format)
+            {
+                switch (format)
+                {
+                    case AdFormat.Banner:
+                        return IsLoaded(AdFormat.Banner);
+                    case AdFormat.Interstitial:
+                        return interstitialAd != null && interstitialAd.CanShowAd();
+                    case AdFormat.Rewarded:
+                        return rewardedAd != null && rewardedAd.CanShowAd();
+                    default:
+                        return rewardedInterstitialAd != null && rewardedInterstitialAd.CanShowAd();
+                }
+            }
+
+            public override void ShowBanner()
+            {
+                bannerView?.Show();
+            }
+
+            public override void HideBanner()
+            {
+                bannerView?.Hide();
+            }
+
+            public override void DestroyBanner()
+            {
+                if (bannerView != null)
+                {
+                    bannerView.Destroy();
+                    bannerView = null;
+                    bannerLoaded = false;
+                }
+            }
+
+            public override void ShowFullscreen(AdFormat format)
+            {
+                switch (format)
+                {
+                    case AdFormat.Interstitial:
+                        interstitialAd.Show();
+                        interstitialAd = null;
+                        break;
+
+                    case AdFormat.Rewarded:
+                        rewardedAd.Show((Reward reward) =>
+                        {
+                            Debug.Log($"[AdManager] Reward earned: {reward.Type}");
+                            RaiseRewardEarned(AdFormat.Rewarded);
+                        });
+                        rewardedAd = null;
+                        break;
+
+                    case AdFormat.RewardedInterstitial:
+                        rewardedInterstitialAd.Show((Reward reward) =>
+                        {
+                            RaiseRewardEarned(AdFormat.RewardedInterstitial);
+                        });
+                        rewardedInterstitialAd = null;
+                        break;
+                }
+            }
+
+            public override void TearDown()
+            {
+                DestroyBanner();
+
+                rewardedAd?.Destroy();
+                rewardedAd = null;
+
+                interstitialAd?.Destroy();
+                interstitialAd = null;
+
+                rewardedInterstitialAd?.Destroy();
+                rewardedInterstitialAd = null;
+            }
+        }
+#endif
+
+#if !EASY_ADMOB_GOOGLE_MOBILE_ADS
+        /// <summary>
+        /// Stand-in for when the SDK isn't imported (or EASY_ADMOB_GOOGLE_MOBILE_ADS is
+        /// not defined). It exists so the public API, the retry timers and the events
+        /// stay in exactly one place instead of being duplicated behind #if in every
+        /// method: this implementation simply reports "nothing available" and Start logs
+        /// the familiar warning.
+        /// </summary>
+        private sealed class UnavailableAdPlatform : AdPlatform
+        {
+            public override bool IsAvailable => false;
+
+            public override IEnumerator Initialize()
+            {
+                yield break;
+            }
+
+            public override void RequestLoad(AdFormat format)
+            {
+            }
+
+            public override bool IsLoaded(AdFormat format)
+            {
+                return false;
+            }
+
+            public override bool CanShow(AdFormat format)
+            {
+                return false;
+            }
+
+            public override void ShowBanner()
+            {
+            }
+
+            public override void HideBanner()
+            {
+            }
+
+            public override void DestroyBanner()
+            {
+            }
+
+            public override void ShowFullscreen(AdFormat format)
+            {
+            }
+
+            public override void TearDown()
+            {
+            }
+        }
+#endif
     }
 }

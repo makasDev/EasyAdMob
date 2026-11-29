@@ -14,7 +14,7 @@ namespace EasyAdMob
         public void ShowBanner()
         {
             AdManager.Instance?.ShowBannerAd(
-                onAdUnavailable: () => Debug.Log("[EasyAdMob Showcase] Banner ad not loaded yet - loading now."));
+                onAdUnavailable: () => Debug.Log("[EasyAdMob Showcase] Banner ad not available (its Load On Start toggle is off, or nothing has loaded yet)."));
         }
 
         public void HideBanner()

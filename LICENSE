@@ -1,451 +1,340 @@
-EasyAdMob for Unity
+EasyAdMob Licence
+Version 1.0 -- 29 November 2026
+
 Copyright (c) 2026 Faris Makaš (makasDev)
-
-This work is licensed under the Creative Commons
-Attribution-NonCommercial-ShareAlike 4.0 International License (CC BY-NC-SA 4.0).
-To view a copy of this license, visit https://creativecommons.org/licenses/by-nc-sa/4.0/.
-
-Attribution is required: anyone who uses, forks, or modifies this package must credit
-Faris Makaš (makasDev) and link back to https://github.com/makasDev/EasyAdMob.
-Commercial use is not permitted. Derivatives must be licensed under the same terms.
+https://github.com/makasDev/EasyAdMob
 
 ===============================================================================
 
-Attribution-NonCommercial-ShareAlike 4.0 International
-
-=======================================================================
-
-Creative Commons Corporation ("Creative Commons") is not a law firm and
-does not provide legal services or legal advice. Distribution of
-Creative Commons public licenses does not create a lawyer-client or
-other relationship. Creative Commons makes its licenses and related
-information available on an "as-is" basis. Creative Commons gives no
-warranties regarding its licenses, any material licensed under their
-terms and conditions, or any related information. Creative Commons
-disclaims all liability for damages resulting from their use to the
-fullest extent possible.
-
-Using Creative Commons Public Licenses
-
-Creative Commons public licenses provide a standard set of terms and
-conditions that creators and other rights holders may use to share
-original works of authorship and other material subject to copyright
-and certain other rights specified in the public license below. The
-following considerations are for informational purposes only, are not
-exhaustive, and do not form part of our licenses.
-
-     Considerations for licensors: Our public licenses are
-     intended for use by those authorized to give the public
-     permission to use material in ways otherwise restricted by
-     copyright and certain other rights. Our licenses are
-     irrevocable. Licensors should read and understand the terms
-     and conditions of the license they choose before applying it.
-     Licensors should also secure all rights necessary before
-     applying our licenses so that the public can reuse the
-     material as expected. Licensors should clearly mark any
-     material not subject to the license. This includes other CC-
-     licensed material, or material used under an exception or
-     limitation to copyright. More considerations for licensors:
-    wiki.creativecommons.org/Considerations_for_licensors
-
-     Considerations for the public: By using one of our public
-     licenses, a licensor grants the public permission to use the
-     licensed material under specified terms and conditions. If
-     the licensor's permission is not necessary for any reason--for
-     example, because of any applicable exception or limitation to
-     copyright--then that use is not regulated by the license. Our
-     licenses grant only permissions under copyright and certain
-     other rights that a licensor has authority to grant. Use of
-     the licensed material may still be restricted for other
-     reasons, including because others have copyright or other
-     rights in the material. A licensor may make special requests,
-     such as asking that all changes be marked or described.
-     Although not required by our licenses, you are encouraged to
-     respect those requests where reasonable. More considerations
-     for the public:
-    wiki.creativecommons.org/Considerations_for_licensees
-
-=======================================================================
-
-Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International
-Public License
-
-By exercising the Licensed Rights (defined below), You accept and agree
-to be bound by the terms and conditions of this Creative Commons
-Attribution-NonCommercial-ShareAlike 4.0 International Public License
-("Public License"). To the extent this Public License may be
-interpreted as a contract, You are granted the Licensed Rights in
-consideration of Your acceptance of these terms and conditions, and the
-Licensor grants You such rights in consideration of benefits the
-Licensor receives from making the Licensed Material available under
-these terms and conditions.
-
-
-Section 1 -- Definitions.
-
-  a. Adapted Material means material subject to Copyright and Similar
-     Rights that is derived from or based upon the Licensed Material
-     and in which the Licensed Material is translated, altered,
-     arranged, transformed, or otherwise modified in a manner requiring
-     permission under the Copyright and Similar Rights held by the
-     Licensor. For purposes of this Public License, where the Licensed
-     Material is a musical work, performance, or sound recording,
-     Adapted Material is always produced where the Licensed Material is
-     synched in timed relation with a moving image.
-
-  b. Adapter's License means the license You apply to Your Copyright
-     and Similar Rights in Your contributions to Adapted Material in
-     accordance with the terms and conditions of this Public License.
-
-  c. BY-NC-SA Compatible License means a license listed at
-     creativecommons.org/compatiblelicenses, approved by Creative
-     Commons as essentially the equivalent of this Public License.
-
-  d. Copyright and Similar Rights means copyright and/or similar rights
-     closely related to copyright including, without limitation,
-     performance, broadcast, sound recording, and Sui Generis Database
-     Rights, without regard to how the rights are labeled or
-     categorized. For purposes of this Public License, the rights
-     specified in Section 2(b)(1)-(2) are not Copyright and Similar
-     Rights.
-
-  e. Effective Technological Measures means those measures that, in the
-     absence of proper authority, may not be circumvented under laws
-     fulfilling obligations under Article 11 of the WIPO Copyright
-     Treaty adopted on December 20, 1996, and/or similar international
-     agreements.
-
-  f. Exceptions and Limitations means fair use, fair dealing, and/or
-     any other exception or limitation to Copyright and Similar Rights
-     that applies to Your use of the Licensed Material.
-
-  g. License Elements means the license attributes listed in the name
-     of a Creative Commons Public License. The License Elements of this
-     Public License are Attribution, NonCommercial, and ShareAlike.
-
-  h. Licensed Material means the artistic or literary work, database,
-     or other material to which the Licensor applied this Public
-     License.
-
-  i. Licensed Rights means the rights granted to You subject to the
-     terms and conditions of this Public License, which are limited to
-     all Copyright and Similar Rights that apply to Your use of the
-     Licensed Material and that the Licensor has authority to license.
-
-  j. Licensor means the individual(s) or entity(ies) granting rights
-     under this Public License.
-
-  k. NonCommercial means not primarily intended for or directed towards
-     commercial advantage or monetary compensation. For purposes of
-     this Public License, the exchange of the Licensed Material for
-     other material subject to Copyright and Similar Rights by digital
-     file-sharing or similar means is NonCommercial provided there is
-     no payment of monetary compensation in connection with the
-     exchange.
-
-  l. Share means to provide material to the public by any means or
-     process that requires permission under the Licensed Rights, such
-     as reproduction, public display, public performance, distribution,
-     dissemination, communication, or importation, and to make material
-     available to the public including in ways that members of the
-     public may access the material from a place and at a time
-     individually chosen by them.
-
-  m. Sui Generis Database Rights means rights other than copyright
-     resulting from Directive 96/9/EC of the European Parliament and of
-     the Council of 11 March 1996 on the legal protection of databases,
-     as amended and/or succeeded, as well as other essentially
-     equivalent rights anywhere in the world.
-
-  n. You means the individual or entity exercising the Licensed Rights
-     under this Public License. Your has a corresponding meaning.
-
-
-Section 2 -- Scope.
-
-  a. License grant.
-
-       1. Subject to the terms and conditions of this Public License,
-          the Licensor hereby grants You a worldwide, royalty-free,
-          non-sublicensable, non-exclusive, irrevocable license to
-          exercise the Licensed Rights in the Licensed Material to:
-
-            a. reproduce and Share the Licensed Material, in whole or
-               in part, for NonCommercial purposes only; and
-
-            b. produce, reproduce, and Share Adapted Material for
-               NonCommercial purposes only.
-
-       2. Exceptions and Limitations. For the avoidance of doubt, where
-          Exceptions and Limitations apply to Your use, this Public
-          License does not apply, and You do not need to comply with
-          its terms and conditions.
-
-       3. Term. The term of this Public License is specified in Section
-          6(a).
-
-       4. Media and formats; technical modifications allowed. The
-          Licensor authorizes You to exercise the Licensed Rights in
-          all media and formats whether now known or hereafter created,
-          and to make technical modifications necessary to do so. The
-          Licensor waives and/or agrees not to assert any right or
-          authority to forbid You from making technical modifications
-          necessary to exercise the Licensed Rights, including
-          technical modifications necessary to circumvent Effective
-          Technological Measures. For purposes of this Public License,
-          simply making modifications authorized by this Section 2(a)
-          (4) never produces Adapted Material.
-
-       5. Downstream recipients.
-
-            a. Offer from the Licensor -- Licensed Material. Every
-               recipient of the Licensed Material automatically
-               receives an offer from the Licensor to exercise the
-               Licensed Rights under the terms and conditions of this
-               Public License.
-
-            b. Additional offer from the Licensor -- Adapted Material.
-               Every recipient of Adapted Material from You
-               automatically receives an offer from the Licensor to
-               exercise the Licensed Rights in the Adapted Material
-               under the conditions of the Adapter's License You apply.
-
-            c. No downstream restrictions. You may not offer or impose
-               any additional or different terms or conditions on, or
-               apply any Effective Technological Measures to, the
-               Licensed Material if doing so restricts exercise of the
-               Licensed Rights by any recipient of the Licensed
-               Material.
-
-       6. No endorsement. Nothing in this Public License constitutes or
-          may be construed as permission to assert or imply that You
-          are, or that Your use of the Licensed Material is, connected
-          with, or sponsored, endorsed, or granted official status by,
-          the Licensor or others designated to receive attribution as
-          provided in Section 3(a)(1)(A)(i).
-
-  b. Other rights.
-
-       1. Moral rights, such as the right of integrity, are not
-          licensed under this Public License, nor are publicity,
-          privacy, and/or other similar personality rights; however, to
-          the extent possible, the Licensor waives and/or agrees not to
-          assert any such rights held by the Licensor to the limited
-          extent necessary to allow You to exercise the Licensed
-          Rights, but not otherwise.
-
-       2. Patent and trademark rights are not licensed under this
-          Public License.
-
-       3. To the extent possible, the Licensor waives any right to
-          collect royalties from You for the exercise of the Licensed
-          Rights, whether directly or through a collecting society
-          under any voluntary or waivable statutory or compulsory
-          licensing scheme. In all other cases the Licensor expressly
-          reserves any right to collect such royalties, including when
-          the Licensed Material is used other than for NonCommercial
-          purposes.
-
-
-Section 3 -- License Conditions.
-
-Your exercise of the Licensed Rights is expressly made subject to the
-following conditions.
-
-  a. Attribution.
-
-       1. If You Share the Licensed Material (including in modified
-          form), You must:
-
-            a. retain the following if it is supplied by the Licensor
-               with the Licensed Material:
-
-                 i. identification of the creator(s) of the Licensed
-                    Material and any others designated to receive
-                    attribution, in any reasonable manner requested by
-                    the Licensor (including by pseudonym if
-                    designated);
-
-                ii. a copyright notice;
-
-               iii. a notice that refers to this Public License;
-
-                iv. a notice that refers to the disclaimer of
-                    warranties;
-
-                 v. a URI or hyperlink to the Licensed Material to the
-                    extent reasonably practicable;
-
-            b. indicate if You modified the Licensed Material and
-               retain an indication of any previous modifications; and
-
-            c. indicate the Licensed Material is licensed under this
-               Public License, and include the text of, or the URI or
-               hyperlink to, this Public License.
-
-       2. You may satisfy the conditions in Section 3(a)(1) in any
-          reasonable manner based on the medium, means, and context in
-          which You Share the Licensed Material. For example, it may be
-          reasonable to satisfy the conditions by providing a URI or
-          hyperlink to a resource that includes the required
-          information.
-       3. If requested by the Licensor, You must remove any of the
-          information required by Section 3(a)(1)(A) to the extent
-          reasonably practicable.
-
-  b. ShareAlike.
-
-     In addition to the conditions in Section 3(a), if You Share
-     Adapted Material You produce, the following conditions also apply.
-
-       1. The Adapter's License You apply must be a Creative Commons
-          license with the same License Elements, this version or
-          later, or a BY-NC-SA Compatible License.
-
-       2. You must include the text of, or the URI or hyperlink to, the
-          Adapter's License You apply. You may satisfy this condition
-          in any reasonable manner based on the medium, means, and
-          context in which You Share Adapted Material.
-
-       3. You may not offer or impose any additional or different terms
-          or conditions on, or apply any Effective Technological
-          Measures to, Adapted Material that restrict exercise of the
-          rights granted under the Adapter's License You apply.
-
-
-Section 4 -- Sui Generis Database Rights.
-
-Where the Licensed Rights include Sui Generis Database Rights that
-apply to Your use of the Licensed Material:
-
-  a. for the avoidance of doubt, Section 2(a)(1) grants You the right
-     to extract, reuse, reproduce, and Share all or a substantial
-     portion of the contents of the database for NonCommercial purposes
-     only;
-
-  b. if You include all or a substantial portion of the database
-     contents in a database in which You have Sui Generis Database
-     Rights, then the database in which You have Sui Generis Database
-     Rights (but not its individual contents) is Adapted Material,
-     including for purposes of Section 3(b); and
-
-  c. You must comply with the conditions in Section 3(a) if You Share
-     all or a substantial portion of the contents of the database.
-
-For the avoidance of doubt, this Section 4 supplements and does not
-replace Your obligations under this Public License where the Licensed
-Rights include other Copyright and Similar Rights.
-
-
-Section 5 -- Disclaimer of Warranties and Limitation of Liability.
-
-  a. UNLESS OTHERWISE SEPARATELY UNDERTAKEN BY THE LICENSOR, TO THE
-     EXTENT POSSIBLE, THE LICENSOR OFFERS THE LICENSED MATERIAL AS-IS
-     AND AS-AVAILABLE, AND MAKES NO REPRESENTATIONS OR WARRANTIES OF
-     ANY KIND CONCERNING THE LICENSED MATERIAL, WHETHER EXPRESS,
-     IMPLIED, STATUTORY, OR OTHER. THIS INCLUDES, WITHOUT LIMITATION,
-     WARRANTIES OF TITLE, MERCHANTABILITY, FITNESS FOR A PARTICULAR
-     PURPOSE, NON-INFRINGEMENT, ABSENCE OF LATENT OR OTHER DEFECTS,
-     ACCURACY, OR THE PRESENCE OR ABSENCE OF ERRORS, WHETHER OR NOT
-     KNOWN OR DISCOVERABLE. WHERE DISCLAIMERS OF WARRANTIES ARE NOT
-     ALLOWED IN FULL OR IN PART, THIS DISCLAIMER MAY NOT APPLY TO YOU.
-
-  b. TO THE EXTENT POSSIBLE, IN NO EVENT WILL THE LICENSOR BE LIABLE
-     TO YOU ON ANY LEGAL THEORY (INCLUDING, WITHOUT LIMITATION,
-     NEGLIGENCE) OR OTHERWISE FOR ANY DIRECT, SPECIAL, INDIRECT,
-     INCIDENTAL, CONSEQUENTIAL, PUNITIVE, EXEMPLARY, OR OTHER LOSSES,
-     COSTS, EXPENSES, OR DAMAGES ARISING OUT OF THIS PUBLIC LICENSE OR
-     USE OF THE LICENSED MATERIAL, EVEN IF THE LICENSOR HAS BEEN
-     ADVISED OF THE POSSIBILITY OF SUCH LOSSES, COSTS, EXPENSES, OR
-     DAMAGES. WHERE A LIMITATION OF LIABILITY IS NOT ALLOWED IN FULL OR
-     IN PART, THIS LIMITATION MAY NOT APPLY TO YOU.
-
-  c. The disclaimer of warranties and limitation of liability provided
-     above shall be interpreted in a manner that, to the extent
-     possible, most closely approximates an absolute disclaimer and
-     waiver of all liability.
-
-
-Section 6 -- Term and Termination.
-
-  a. This Public License applies for the term of the Copyright and
-     Similar Rights licensed here. However, if You fail to comply with
-     this Public License, then Your rights under this Public License
-     terminate automatically.
-
-  b. Where Your right to use the Licensed Material has terminated under
-     Section 6(a), it reinstates:
-
-       1. automatically as of the date the violation is cured, provided
-          it is cured within 30 days of Your discovery of the
-          violation; or
-
-       2. upon express reinstatement by the Licensor.
-
-     For the avoidance of doubt, this Section 6(b) does not affect any
-     right the Licensor may have to seek remedies for Your violations
-     of this Public License.
-
-  c. For the avoidance of doubt, the Licensor may also offer the
-     Licensed Material under separate terms or conditions or stop
-     distributing the Licensed Material at any time; however, doing so
-     will not terminate this Public License.
-
-  d. Sections 1, 5, 6, 7, and 8 survive termination of this Public
-     License.
-
-
-Section 7 -- Other Terms and Conditions.
-
-  a. The Licensor shall not be bound by any additional or different
-     terms or conditions communicated by You unless expressly agreed.
-
-  b. Any arrangements, understandings, or agreements regarding the
-     Licensed Material not stated herein are separate from and
-     independent of the terms and conditions of this Public License.
-
-
-Section 8 -- Interpretation.
-
-  a. For the avoidance of doubt, this Public License does not, and
-     shall not be interpreted to, reduce, limit, restrict, or impose
-     conditions on any use of the Licensed Material that could lawfully
-     be made without permission under this Public License.
-
-  b. To the extent possible, if any provision of this Public License is
-     deemed unenforceable, it shall be automatically reformed to the
-     minimum extent necessary to make it enforceable. If the provision
-     cannot be reformed, it shall be severed from this Public License
-     without affecting the enforceability of the remaining terms and
-     conditions.
-
-  c. No term or condition of this Public License will be waived and no
-     failure to comply consented to unless expressly agreed to by the
-     Licensor.
-
-  d. Nothing in this Public License constitutes or may be interpreted
-     as a limitation upon, or waiver of, any privileges and immunities
-     that apply to the Licensor or You, including from the legal
-     processes of any jurisdiction or authority.
-
-=======================================================================
-
-Creative Commons is not a party to its public
-licenses. Notwithstanding, Creative Commons may elect to apply one of
-its public licenses to material it publishes and in those instances
-will be considered the “Licensor.” The text of the Creative Commons
-public licenses is dedicated to the public domain under the CC0 Public
-Domain Dedication. Except for the limited purpose of indicating that
-material is shared under a Creative Commons public license or as
-otherwise permitted by the Creative Commons policies published at
-creativecommons.org/policies, Creative Commons does not authorize the
-use of the trademark "Creative Commons" or any other trademark or logo
-of Creative Commons without its prior written consent including,
-without limitation, in connection with any unauthorized modifications
-to any of its public licenses or any other arrangements,
-understandings, or agreements concerning use of licensed material. For
-the avoidance of doubt, this paragraph does not form part of the
-public licenses.
-
-Creative Commons may be contacted at creativecommons.org.
+PREAMBLE
+
+This licence covers the EasyAdMob Unity package: a wrapper that makes it
+easier to load and show Google Mobile Ads (banner, interstitial and rewarded)
+in Unity games. EasyAdMob was written by Faris Makaš (makasDev) and is
+published so that developers can use it for free.
+
+The single most important idea in this licence is the difference between a
+Game and the Package:
 
+  * You are free to use the Package, to ship it inside your Game, and to sell
+    that Game -- commercially, on any store, on any platform -- and keep all
+    of the revenue. Your Game owes nobody anything: no credit, no licence
+    terms, no share-alike, nothing.
+
+  * You are not free to turn the Package itself into the thing you sell. The
+    Package may not be resold, re-published for a fee, bundled into a paid
+    asset or tool, or otherwise monetised as a product.
+
+Everything below is written to make that distinction as clear as possible.
+
+By using, copying, modifying or distributing the Package you accept these
+terms. If you do not accept them, do not use the Package.
+
+===============================================================================
+
+1. DEFINITIONS
+
+  1.1  "The Package" means the EasyAdMob software in any of its forms: all
+       source code, C# scripts, Editor code, shaders, samples, prefabs,
+       documentation, icons and other files contained in the EasyAdMob
+       repository at https://github.com/makasDev/EasyAdMob and in the Unity
+       package "com.makasdev.easyadmob", in any version, together with any
+       Derivative of any of those things.
+
+  1.2  "Game" means an interactive application, game, simulation, XR
+       experience, demo or other content produced with Unity (or any other
+       engine or toolchain) in which the Package is used merely as part of
+       the development and build process. A Game is not a Derivative of the
+       Package for the purposes of this licence, even if the Package's code
+       is compiled into, shipped with, or executed by the Game, and even if
+       the Game earns money. What matters is what the Game is: finished
+       content for players, not a copy of the Package or development tooling
+       sold to other developers.
+
+  1.3  "Derivative" means any copy of the Package, or any part of it, which
+       is modified, extended, adapted, translated, wrapped, re-packaged,
+       re-published, forked, or incorporated into another software product,
+       library, framework, plugin, template, tool, asset pack or course
+       material -- anything other than a Game. A Game that merely uses the
+       Package is not a Derivative.
+
+  1.4  "Redistribute" means to make the Package or any Derivative available
+       to any third party by any means, including publishing source code,
+       uploading to a repository host, file-sharing service or marketplace,
+       sending a copy to another person, or otherwise supplying it.
+
+  1.5  "Monetise the Package" means to earn money from, or to charge money
+       for, the Package itself as a product rather than from a Game made
+       with it.
+
+  1.6  "You" / "Your" means the individual or organisation exercising the
+       rights granted by this licence, and includes anyone who receives the
+       Package or a Derivative from You.
+
+  1.7  "The Licensor" means Faris Makaš (makasDev), the copyright holder of
+       the Package.
+
+===============================================================================
+
+2. GRANT OF RIGHTS
+
+Subject to Section 3 (Restrictions) and Section 4 (Attribution), the
+Licensor grants You a worldwide, perpetual, royalty-free, non-exclusive right
+to:
+
+  2.1  Use the Package for any purpose, including commercial work, at no fee.
+
+  2.2  Copy, modify, merge, extend, refactor and publish Derivatives of the
+       Package, and let others do the same.
+
+  2.3  Use the Package to build, bundle, publish, distribute, sell and
+       monetise Games -- free, paid, ad-supported, or funded in any other
+       way -- on any platform, through any store or publisher, and keep all
+       of the revenue those Games earn. This includes Games that are made
+       with modified copies of the Package.
+
+  2.4  Ship a compiled, assembled or otherwise built copy of the Package
+       inside a Game, without crediting anyone: no attribution is required
+       in the Game itself, its credits, its splash screen, its store listing,
+       its documentation, its about box, or anywhere else that a player or
+       customer of Your Game can see.
+
+  2.5  Apply whatever terms You like to Your Game -- Your own licence, EULA,
+       privacy policy, store terms, or closed-source terms -- without this
+       licence applying to Your Game, and without any share-alike,
+       copyleft, disclosure or open-sourcing obligation attaching to Your
+       Game or to Your own original code, art, design or content.
+
+  2.6  Use the Package privately, inside a company, in client work, and in
+       contract or commissioned projects.
+
+Nothing in this licence obliges You to pay the Licensor, to report Your use,
+to request permission, or to notify the Licensor of anything.
+
+===============================================================================
+
+3. RESTRICTIONS -- YOU MAY NOT MONETISE THE PACKAGE ITSELF
+
+This Section is the limit on the rights granted in Section 2. Regardless of
+how Section 2 is worded, You may NOT do any of the following with the Package
+or with any Derivative:
+
+  3.1  Resell it. Sell the Package or any Derivative, in whole or in part, or
+       charge any fee, licence fee, royalty or minimum price for a copy of
+       it.
+
+  3.2  Re-publish it as a paid product. Publish, host or distribute the
+       Package or any Derivative as a paid asset, paid plugin, paid extension,
+       paid template, paid source-code product, paid sample project, or paid
+       developer tool -- including on the Unity Asset Store, itch.io,
+       Gumroad, marketplace storefronts or similar.
+
+  3.3  Bundle it into a paid asset, tool or product. Include the Package or
+       any Derivative, in whole or in part, inside any paid product whose
+       value is tooling, plugins, templates, frameworks, asset packs, source
+       code, project setups or similar material sold to other developers.
+       This applies even if the Package is "just one part" of the paid
+       product, and even if You also add Your own material.
+
+  3.4  Charge for access to it. Gate, paywall, lock or subscription-gate the
+       Package or any Derivative behind payment, membership, a "pro" tier,
+       private repository access, a course, or any other paid access
+       mechanism. The Package and any Derivative must be obtainable free of
+       charge by anyone who wants them.
+
+  3.5  Offer it as a paid service. Provide the Package or any Derivative as
+       a paid service, SaaS, SDK, API, backend, hosted service, subscription
+       or consultancy deliverable, where the Package is itself what is being
+       sold or supplied for money.
+
+  3.6  Sell licences or keys. Sell, sublicense for money, or issue
+       commercial, extended, seat-based, team or enterprise licences, keys or
+       tokens in the Package or in any Derivative, or sell any exemption from
+       this Section.
+
+  3.7  Sell Your Game is NOT restricted. For the avoidance of doubt, and to
+       repeat it once more because it is the whole point of this licence:
+       building a Game -- free or paid -- with the Package, and earning money
+       from that Game, is fully permitted under Section 2. What is forbidden
+       is earning money from the Package.
+
+  3.8  Voluntary donations and sponsorship. You may accept voluntary
+       donations, tips or sponsorship for Your work, provided that the
+       Package and any Derivative remain available to everyone free of charge
+       under this licence. Accepting a donation does not make the Package a
+       paid product.
+
+  3.9  No extra restrictions on recipients. You may not Redistribute the
+       Package or a Derivative under terms that restrict the rights this
+       licence grants to Your recipients, and You may not apply technological
+       measures that prevent others from exercising those rights.
+
+===============================================================================
+
+4. ATTRIBUTION -- MANDATORY ON FORKS AND REDISTRIBUTION
+
+This Section carries forward the attribution requirement that has applied to
+EasyAdMob since it was first published. It applies to the Package and to
+Derivatives -- that is, to copies of the software, not to Games made with it
+(Games are exempt: see Section 2.4).
+
+If You produce a Derivative, or if You Redistribute the Package or any
+Derivative, You must:
+
+  4.1  Retain the copyright notice "Copyright (c) 2026 Faris Makaš
+       (makasDev)", unmodified, in the source code and/or in the distributed
+       files.
+
+  4.2  Include a copy of this licence (this LICENSE file) with the Package or
+       the Derivative.
+
+  4.3  Credit the original author clearly and visibly -- in Your README, in
+       Your package documentation, in Your repository or marketplace listing,
+       or in another reasonable place where users of Your distribution will
+       see it -- in substantially this form:
+
+           Based on EasyAdMob by Faris Makaš (makasDev)
+           https://github.com/makasDev/EasyAdMob
+
+  4.4  State that You modified the Package, if You did, and describe Your
+       changes in a reasonable way (for example in a changelog or in Your
+       README).
+
+  4.5  Not falsely claim that You wrote the original Package, and not remove
+       or obscure the origin, authorship or provenance of the Package.
+
+These requirements survive forking: anyone who forks or Redistributes Your
+Derivative is bound by the same obligation to credit Faris Makaš (makasDev)
+and link to the repository, and You must not distribute Your Derivative in a
+way that removes or weakens that obligation.
+
+===============================================================================
+
+5. NO WARRANTY AND LIMITATION OF LIABILITY
+
+  5.1  THE PACKAGE IS PROVIDED "AS IS" AND "AS AVAILABLE", WITHOUT WARRANTY
+       OF ANY KIND, EXPRESS, IMPLIED OR STATUTORY, INCLUDING BUT NOT LIMITED
+       TO THE IMPLIED WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+       PURPOSE, TITLE, ACCURACY, NON-INFRINGEMENT, AND QUIET ENJOYMENT. THE
+       LICENSOR DOES NOT WARRANT THAT THE PACKAGE WILL BE ERROR-FREE,
+       UNINTERRUPTED, SECURE, COMPATIBLE WITH ANY PARTICULAR VERSION OF
+       UNITY OR THE GOOGLE MOBILE ADS SDK, OR THAT IT WILL KEEP WORKING.
+
+  5.2  YOU USE THE PACKAGE ENTIRELY AT YOUR OWN RISK. TO THE FULLEST EXTENT
+       PERMITTED BY LAW, THE LICENSOR SHALL NOT BE LIABLE FOR ANY CLAIM,
+       DAMAGE OR LOSS ARISING OUT OF OR IN CONNECTION WITH THE PACKAGE OR
+       THIS LICENCE, INCLUDING DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+       CONSEQUENTIAL, EXEMPLARY OR PUNITIVE DAMAGES, LOSS OF PROFITS,
+       REVENUE, DATA, GOODWILL, OR BUSINESS, OR THE COST OF SUBSTITUTE
+       GOODS OR SERVICES, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH
+       DAMAGES.
+
+  5.3  You are solely responsible for Your Game and for complying with the
+       terms of any third party whose services You use with the Package,
+       including the Google Mobile Ads / AdMob terms, platform and app-store
+       policies, and any applicable advertising, privacy or consumer law. The
+       Licensor gives no undertaking about any of those.
+
+  5.4  Nothing in this Section limits liability that cannot lawfully be
+       limited.
+
+===============================================================================
+
+6. TERMINATION
+
+  6.1  The rights granted in Section 2 terminate automatically and without
+       notice if You breach Section 3 (monetising the Package) or Section 4
+       (attribution). From that moment You have no right to use, copy,
+       modify or Redistribute the Package, and You must stop doing so and
+       destroy or remove Your copies of it from any distribution You
+       control.
+
+  6.2  If You cure the breach within 30 days of becoming aware of it, Your
+       rights are reinstated automatically as of the date the breach is
+       cured. The Licensor may also reinstate Your rights expressly.
+
+  6.3  Reinstatement does not affect any right the Licensor has to seek a
+       remedy for a past breach.
+
+  6.4  Termination does not affect anyone who lawfully received the Package
+       or a Derivative from You before the breach; their rights under this
+       licence continue, provided they comply with it.
+
+===============================================================================
+
+7. INTERPRETATION, PRECEDENCE AND GENERAL TERMS
+
+  7.1  Order of precedence. If any part of this licence appears to conflict
+       with another part, the following order applies, from highest to
+       lowest:
+
+         (a) Section 3 -- Restrictions (You may not monetise the Package);
+         (b) Section 4 -- Attribution;
+         (c) Section 2 -- Grant of rights;
+         (d) all remaining Sections.
+
+       Section 3 is therefore always read as an exception to, and a limit
+       on, every permission stated elsewhere in this licence.
+
+  7.2  Game and Package are different things. Any reading of this licence
+       that would make a Game a "Derivative", or that would impose credit,
+       disclosure or share-alike obligations on a Game or on Your own
+       original code, is wrong and is to be disregarded. See Sections 1.2
+       and 2.4.
+
+  7.3  Severability and reformation. If any provision is held unenforceable,
+       it is narrowed to the minimum extent necessary to make it
+       enforceable, or, if that is impossible, severed; the rest of this
+       licence stays in force.
+
+  7.4  No other rights. This licence grants rights under copyright only. No
+       trademark right, patent right, or right in any name, logo or brand is
+       granted. You may use "EasyAdMob" and "makasDev" to describe the
+       origin of the software as required by Section 4, and for no other
+       purpose; in particular, You may not use them in a way that suggests
+       the Licensor endorses, sponsors, certifies or is otherwise connected
+       with Your Game or Your Derivative, unless the Licensor agrees in
+       writing.
+
+  7.5  No partnership, agency or employment is created by this licence.
+
+  7.6  Waiver. No failure by the Licensor to enforce this licence is a
+       waiver of it, and no permission to deviate from it is effective
+       unless the Licensor states it in writing.
+
+  7.7  Superseding previous terms. This licence replaces the Creative
+       Commons Attribution-NonCommercial-ShareAlike 4.0 International
+       (CC BY-NC-SA 4.0) terms that were previously published for this
+       Package. Copies of the Package that were obtained while it was
+       offered under CC BY-NC-SA 4.0 may continue to be used under the terms
+       they were obtained under; You may instead choose to rely on this
+       licence, which is strictly more permissive. From the date of this
+       licence, the terms above are the licence for the Package.
+
+  7.8  Entire agreement. This licence is the entire agreement between You
+       and the Licensor about the Package, and replaces any earlier
+       statement about the Package's licensing terms.
+
+===============================================================================
+
+8. APPLYING THIS LICENCE TO YOUR OWN DERIVATIVE
+
+If You publish a Derivative, apply this licence to it, so that the same
+Game-versus-Package distinction and the same attribution requirement continue
+down the chain. Concretely:
+
+  * keep this LICENSE file in Your distribution (with this Section 8 kept
+    intact so downstream forks know what to do);
+  * keep the copyright line and the credit to Faris Makaš (makasDev) with
+    the repository link;
+  * say what You changed;
+  * make Your Derivative available free of charge, as this licence requires;
+  * state that the Derivative is for use in Games free of charge and that
+    Games built with it are not restricted by it.
+
+===============================================================================
+
+END OF LICENCE
+
+Questions about this licence, or about using EasyAdMob in a way that is not
+covered here, go to the author: https://github.com/makasDev/EasyAdMob
