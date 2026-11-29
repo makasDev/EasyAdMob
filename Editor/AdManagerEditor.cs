@@ -420,12 +420,15 @@ namespace EasyAdMob.Editor
                 return;
             }
 
-            // enterChildren: false - only the top-level fields, so this never descends into
-            // the chains' elements and reports them as unknown. The depth check is the same
-            // belt: whatever NextVisible decides to enter, only depth 0 rows are considered.
+            // NextVisible(true) on the first call is what Unity requires to step onto the first
+            // property at all - passing false here throws an "Invalid iteration" assert from
+            // the SerializedProperty iterator, once per repaint. It does mean the walk also
+            // descends into the chains' elements, which is exactly why the depth check below
+            // is load-bearing rather than belt-and-braces: only depth 0 rows are fields of
+            // their own.
             var missing = new List<string>();
             SerializedProperty iterator = serializedObject.GetIterator();
-            while (iterator.NextVisible(false))
+            while (iterator.NextVisible(true))
             {
                 string name = iterator.name;
 
