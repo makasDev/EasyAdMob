@@ -21,6 +21,7 @@
 * **Clean Singleton Architecture:** Call ads anywhere in your codebase with `using EasyAdMob;`.
 * **Delegate Rewards:** Lambda/action callbacks to grant in-game items upon ad completion, with readiness checked internally.
 * **Per-format Load Toggles:** Banner, interstitial and rewarded interstitial each have their own `Load...OnStart` switch, so you only pay for the formats you actually use. A switched-off format is never loaded and its `Show...Ad` simply calls `onAdUnavailable`.
+* **Rewarded Ad Unit Waterfall:** An ordered chain of rewarded ad units, tried top to bottom — first shot at your highest-floor unit, with progressively cheaper catch-alls below it as guaranteed fallback.
 * **Automatic Retry with Exponential Backoff:** A failed load is retried at `2s → 5s → 15s → 60s → 60s…` per format, one pending attempt at a time, and the backoff rewinds on every explicit load.
 * **UMP Consent Flow:** Optional consent gathering before the SDK initializes, so requests are never fired without the consent the user has given.
 * **Rewards Survive Being Killed Mid-Ad:** A reward earned while the app is being backgrounded or closed is parked in `PlayerPrefs` and handed back to you on the next launch via `OnPendingRewardRecovered`.
@@ -159,6 +160,36 @@ AdManager.Instance.ShowRewardedAd(
 
 ---
 
+## Rewarded Ad Unit Waterfall
+
+A rewarded ad unit can go dry for a slice of your players, and a single unit means every request is a coin flip on it filling. Rather than betting on one, `AdManager` walks an **ordered chain** of rewarded ad units, highest floor price first.
+
+The chain starts at the top:
+
+* The **first** entry is your best-priced unit — put your highest floor price there.
+* An entry is only requested when the one **above it failed to load**. The first entry is always the first thing tried; every lower entry exists to catch the ones above it.
+* Each entry further down should be a progressively cheaper catch-all.
+* Every **new** ad attempt restarts from the top, so each impression is a fresh shot at the best price instead of inheriting whatever the last outage reached.
+
+The package cannot read eCPM. The order is nothing more than **your own ranking** of your ad units by floor price, set in the AdMob dashboard. The package trusts the order you give it and is not smart about it — if the chain is wrong it will faithfully try the wrong units in the wrong order.
+
+A worked example, in priority order:
+
+```csharp
+// Inspector: AdManager -> Rewarded Ad Unit Waterfall
+//   [0] "ca-app-pub-XXXXXXXXXXXXXXXX/1111111111"  // highest floor price, tried first
+//   [1] "ca-app-pub-XXXXXXXXXXXXXXXX/2222222222"  // medium floor price
+//   [2] "ca-app-pub-XXXXXXXXXXXXXXXX/3333333333"  // catch-all, tried last
+```
+
+The chain is exhausted only when the **last** unit fails to load. Only then does the exponential backoff apply — a three-unit waterfall does **not** pay the backoff three times.
+
+**Serialized field:** `rewardedAdUnitIds`, an ordered `string[]` on the `AdManager` component. It is `[HideInInspector]` from the default inspector and rendered as a drag-to-reorder list by this package's `AdManagerEditor`, so the order you see in the Inspector is the order the code uses. Blank entries are allowed and saved, but they are skipped at runtime.
+
+One honest caveat: every fallback costs its own request, so a chain of two or three units is cheap insurance while a ten-unit one burns requests before it ever finds a fill. If you have server-side mediation available, **AdMob Mediation** does this properly — it compares eCPM across networks on Google's servers instead of on the device — and is the better tool whenever you can use it.
+
+---
+
 ## Retry with Exponential Backoff
 
 If a load fails, the format's slot stays empty and a retry is scheduled with an exponential backoff of **2s → 5s → 15s → 60s**, then held at 60s for as long as the device keeps failing:
@@ -238,6 +269,16 @@ Three serialized knobs live under the `Editor Simulation` header (they are ignor
 
 The simulation only activates when the define is set for the **Editor** target. Without it you get the usual "Google Mobile Ads SDK is missing or `EASY_ADMOB_GOOGLE_MOBILE_ADS` symbol is not defined." warning and every `Show...Ad` reports back through `onAdUnavailable`.
 
+**Testing the waterfall in the Editor.** `simulatedLoadFailureRate` fails *every* unit, so it can never demonstrate "unit 1 dry, fall through to unit 2". To exercise the fallback chain, put the substring **`FAIL`** in the ad unit id you want to stay dry (any case, anywhere in the string) — that unit fails, the chain falls through to the next one, and the real waterfall logic runs unchanged. With every unit in the chain failing that way, the exponential backoff kicks in exactly as it would on a device.
+
+```csharp
+// AdManager -> Rewarded Ad Unit Waterfall
+[0] "ca-app-pub-XXXXXXXXXXXXXXXX/1111111111"           // fills, gets the impression
+[1] "ca-app-pub-XXXXXXXXXXXXXXXX/2222222222FAIL"        // dry, chain falls through from it
+```
+
+The marker is only ever *matched*, never rewritten — a marked unit still occupies its place in the chain and burns its own request, so the path exercised is the real one. It exists only inside `SimulatedAdPlatform`, so a device build and the real SDK path can never see it. **A real ad unit id must never contain this substring.**
+
 ---
 
 ## Full API Reference
@@ -268,7 +309,7 @@ Everything below is called as `AdManager.Instance.MethodName(...)`.
 
 | Member | Description |
 | --- | --- |
-| `void LoadRewardedAd()` | Loads (or reloads) a rewarded ad in the background. Called automatically on start and after each show, but safe to call manually. |
+| `void LoadRewardedAd()` | Loads (or reloads) a rewarded ad in the background by walking the ad unit waterfall top-down. Called automatically on start and after each show, but safe to call manually. |
 | `bool IsRewardedAdReady()` | Returns `true` if a rewarded ad is loaded and ready to show. |
 | `void ShowRewardedAd(Action onRewardSuccess, Action onAdUnavailable = null)` | Shows the rewarded ad if ready and invokes `onRewardSuccess` once the player has earned the reward **and** closed the ad. If not ready, invokes `onAdUnavailable` instead and starts loading a new one. |
 | `static event Action OnRewardedAdLoaded` | Fires whenever a new rewarded ad finishes loading and becomes available — subscribe to this if you want to react to ad availability changing anywhere in your codebase, rather than polling `IsRewardedAdReady()`. |

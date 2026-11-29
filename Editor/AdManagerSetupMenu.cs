@@ -813,7 +813,7 @@ namespace EasyAdMob.Editor
 
             SetSerializedString(serializedAdManager, "bannerAdUnitId", bannerId);
             SetSerializedString(serializedAdManager, "interstitialAdUnitId", interstitialId);
-            SetSerializedString(serializedAdManager, "rewardedAdUnitId", rewardedId);
+            SetPrimaryAdUnit(serializedAdManager, "rewardedAdUnitIds", rewardedId);
             SetSerializedString(serializedAdManager, "rewardedInterstitialAdUnitId", rewardedInterstitialId);
 
             if (serializedAdManager.ApplyModifiedProperties())
@@ -933,7 +933,7 @@ namespace EasyAdMob.Editor
 
                     SetSerializedString(serializedAdManager, "bannerAdUnitId", bannerId);
                     SetSerializedString(serializedAdManager, "interstitialAdUnitId", interstitialId);
-                    SetSerializedString(serializedAdManager, "rewardedAdUnitId", rewardedId);
+                    SetPrimaryAdUnit(serializedAdManager, "rewardedAdUnitIds", rewardedId);
                     SetSerializedString(serializedAdManager, "rewardedInterstitialAdUnitId", rewardedInterstitialId);
 
                     if (serializedAdManager.ApplyModifiedProperties())
@@ -991,6 +991,40 @@ namespace EasyAdMob.Editor
             {
                 prop.stringValue = value.Trim();
             }
+        }
+
+        /// <summary>
+        /// Writes the wizard's rewarded unit into the FIRST slot of the ad unit waterfall
+        /// (<c>rewardedAdUnitIds</c>) instead of replacing the whole chain. The rest of the
+        /// waterfall is the developer's own ranking of their ad units by floor price, which the
+        /// wizard has no business overwriting - "Apply IDs" should refresh the primary unit and
+        /// leave the catch-alls the user curated in place.
+        ///
+        /// Falls through to the legacy singular field when the array is absent (a project still on
+        /// an older package layout), so the wizard keeps working across the migration.
+        /// </summary>
+        private void SetPrimaryAdUnit(SerializedObject target, string arrayPropertyName, string value)
+        {
+            SerializedProperty chain = target.FindProperty(arrayPropertyName);
+
+            if (chain == null || !chain.isArray)
+            {
+                // Older package layout: the waterfall array does not exist yet, so there is no
+                // primary slot to write and the migration on AdManager will seed it later.
+                return;
+            }
+
+            if (chain.arraySize == 0)
+            {
+                chain.InsertArrayElementAtIndex(0);
+            }
+
+            if (string.IsNullOrEmpty(value))
+            {
+                return;
+            }
+
+            chain.GetArrayElementAtIndex(0).stringValue = value.Trim();
         }
 
         private void SetSerializedBool(SerializedObject target, string propertyName, bool value)
