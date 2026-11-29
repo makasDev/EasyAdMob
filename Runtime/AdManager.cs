@@ -17,6 +17,12 @@ namespace EasyAdMob
         public static event Action OnRewardedAdLoaded;
         public static event Action OnRewardedInterstitialAdLoaded;
 
+        // Fired whenever any fullscreen ad (rewarded, interstitial, rewarded
+        // interstitial) opens or closes — e.g. so games can pause and resume
+        // background music while the ad is on screen.
+        public static event Action OnAdOpening;
+        public static event Action OnAdClosed;
+
         [Header("Banner Settings")]
         [SerializeField] private string bannerAdUnitId = "ca-app-pub-3940256099942544/6300978111"; // Default Test ID
 #if EASY_ADMOB_GOOGLE_MOBILE_ADS
@@ -220,8 +226,10 @@ namespace EasyAdMob
                 bool rewardGranted = false;
                 RewardedAd adToShow = rewardedAd;
 
+                adToShow.OnAdFullScreenContentOpened += () => OnAdOpening?.Invoke();
                 adToShow.OnAdFullScreenContentClosed += () =>
                 {
+                    OnAdClosed?.Invoke();
                     if (rewardGranted)
                     {
                         onRewardSuccess?.Invoke();
@@ -300,8 +308,10 @@ namespace EasyAdMob
                 bool rewardGranted = false;
                 RewardedInterstitialAd adToShow = rewardedInterstitialAd;
 
+                adToShow.OnAdFullScreenContentOpened += () => OnAdOpening?.Invoke();
                 adToShow.OnAdFullScreenContentClosed += () =>
                 {
+                    OnAdClosed?.Invoke();
                     if (rewardGranted)
                     {
                         onRewardSuccess?.Invoke();
@@ -372,6 +382,9 @@ namespace EasyAdMob
             if (IsInterstitialAdReady())
             {
                 InterstitialAd adToShow = interstitialAd;
+
+                adToShow.OnAdFullScreenContentOpened += () => OnAdOpening?.Invoke();
+                adToShow.OnAdFullScreenContentClosed += () => OnAdClosed?.Invoke();
 
                 // See ShowRewardedAd for why this handler exists - if Show() fails to actually
                 // open, this is the only signal the caller gets that nothing happened.

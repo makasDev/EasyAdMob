@@ -166,6 +166,7 @@ Everything below is called as `AdManager.Instance.MethodName(...)`.
 | Member | Description |
 | --- | --- |
 | `static AdManager Instance` | The singleton instance, available anywhere after the `AdManager` GameObject has run `Awake()`. Always use this instead of tracking your own reference. |
+| `static event Action OnAdOpening` / `OnAdClosed` | Fired whenever any fullscreen ad (rewarded, interstitial, rewarded interstitial) opens or closes — subscribe to pause/resume background music or timers while the ad is on screen. |
 
 **Notes on rewards:** the reward callback fires only after the ad has actually closed, not the moment the reward is technically earned — this avoids granting rewards, or changing game state, while the ad is still on screen. **Notes on failures:** every `Load...Ad` and `Show...Ad` method logs a warning with the underlying error message if something goes wrong (failed to load, failed to display), and automatically queues a fresh load — you generally don't need to write your own retry logic.
 
