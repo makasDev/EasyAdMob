@@ -33,15 +33,16 @@ namespace EasyAdMob
     /// Ad units are configured as a per-format waterfall. Every format owns an ordered
     /// chain of ad unit ids and a load walks it from the top, only moving on to the
     /// next id when the one it is on fails to load - so the best-paying unit is offered
-    /// first and the ones underneath it keep the fill rate up. Only the rewarded format
-    /// ships with more than one id today; the others are single-element chains whose
-    /// second element is a field and a UnitsFor case away, because the index
-    /// bookkeeping that walks a chain is written once, generically.
+    /// first and the ones underneath it keep the fill rate up. Each of the four formats
+    /// has that chain behind its own use...Waterfall toggle, which is OFF by default, so
+    /// an existing project keeps resolving its single ...AdUnitId exactly as it always
+    /// did until its owner deliberately opts that format in. The chain bookkeeping that
+    /// walks a format is written once, generically, for all four.
     ///
     /// It also implements ISerializationCallbackReceiver, which is what heals projects
-    /// that were set up before that waterfall existed: their scenes still store the old
-    /// single-string rewarded unit id, and the callbacks near the serialized fields
-    /// promote it into the chain on load.
+    /// that were set up before those waterfalls existed: their scenes still store the
+    /// old single-string unit ids, and the callbacks near the serialized fields promote
+    /// each one into its own format's chain on load.
     /// </summary>
     public class AdManager : MonoBehaviour, ISerializationCallbackReceiver
     {
@@ -67,6 +68,18 @@ namespace EasyAdMob
         // HandleRewardEarned for the write and HandleAdClosed for the clear.
         public static event Action OnPendingRewardRecovered;
 
+        // Google's TEST unit ids - the same defaults every unit-id field in this file
+        // uses, and what each waterfall below is initialized to. The migration in
+        // OnAfterDeserialize has to recognize them, one per format: a scene saved before
+        // that format's waterfall existed deserializes with the array still holding this
+        // untouched default (Unity runs the field initializer and only then applies the
+        // keys that are actually present in the file), which is exactly the "nothing has
+        // been configured in the chain yet" state the legacy string gets promoted into.
+        private const string BannerWaterfallDefaultUnitId = "ca-app-pub-3940256099942544/6300978111";
+        private const string InterstitialWaterfallDefaultUnitId = "ca-app-pub-3940256099942544/1033173712";
+        private const string RewardedWaterfallDefaultUnitId = "ca-app-pub-3940256099942544/5224354917";
+        private const string RewardedInterstitialWaterfallDefaultUnitId = "ca-app-pub-3940256099942544/5354046379";
+
         [Header("Banner Settings")]
         [SerializeField] private string bannerAdUnitId = "ca-app-pub-3940256099942544/6300978111"; // Default Test ID
 #if EASY_ADMOB_GOOGLE_MOBILE_ADS
@@ -74,27 +87,38 @@ namespace EasyAdMob
 #endif
         [SerializeField] private bool loadBannerOnStart = false;
 
+        [Header("Banner Ad Units (waterfall)")]
+        // Off by default, so an existing project keeps resolving its banner through the
+        // single bannerAdUnitId above, exactly as it always did. When ticked, UnitsFor
+        // walks bannerAdUnitIds instead - see rewardedAdUnitIds for what the chain means.
+        [SerializeField] private bool useBannerWaterfall = false;
+
+        // A plain visible [SerializeField], deliberately NOT [HideInInspector]: the
+        // package's AdManagerEditor draws every field manually now and relies on
+        // [SerializeField] to find them, so hiding a chain here would silently drop it
+        // from the Inspector. Instance initializers cannot seed it from the singular
+        // field, which is why it carries the test default as a literal.
+        [SerializeField] private string[] bannerAdUnitIds = { BannerWaterfallDefaultUnitId };
+
         [Header("Interstitial Settings")]
         [SerializeField] private string interstitialAdUnitId = "ca-app-pub-3940256099942544/1033173712"; // Default Test ID
         [SerializeField] private bool loadInterstitialOnStart = false;
 
-        // Google's rewarded TEST unit id - the same default every other unit-id field
-        // in this file uses, and what the waterfall below is initialized to. The
-        // migration in OnAfterDeserialize has to recognize it: a scene saved before the
-        // waterfall existed deserializes with the array still holding this untouched
-        // default (Unity runs the field initializer and only then applies the keys that
-        // are actually present in the file), which is exactly the "nothing has been
-        // configured in the chain yet" state the legacy string gets promoted into.
-        private const string RewardedWaterfallDefaultUnitId = "ca-app-pub-3940256099942544/5224354917";
+        [Header("Interstitial Ad Units (waterfall)")]
+        // Same pair as the banner: see useBannerWaterfall and bannerAdUnitIds.
+        [SerializeField] private bool useInterstitialWaterfall = false;
+        [SerializeField] private string[] interstitialAdUnitIds = { InterstitialWaterfallDefaultUnitId };
 
         [Header("Rewarded Settings")]
-        // Migration only: nothing at runtime reads this field any more. It used to be
-        // the single rewarded ad unit id, and every project/scene saved before the
-        // waterfall below existed still stores it. See OnAfterDeserialize - its value is
-        // promoted into the waterfall's first slot exactly once, and the field is then
-        // left serialized (never deleted) so every future clone of such a scene heals
-        // itself the same way on its own first load.
-        [HideInInspector]
+        // The single rewarded ad unit id, resolved whenever useRewardedWaterfall below is
+        // off - exactly the pattern banner, interstitial and rewarded interstitial follow,
+        // so all four formats behave identically. It is no longer migration-only: it is
+        // still what heals a scene saved before the waterfall existed (see
+        // OnAfterDeserialize, which promotes it into the chain's first slot exactly once),
+        // but with the toggle off it is what UnitsFor resolves and therefore what a load
+        // actually asks the SDK for. The field is left serialized under this exact name
+        // forever, never deleted, so every future clone of an old scene heals itself the
+        // same way on its own first load.
         [SerializeField] private string rewardedAdUnitId = "ca-app-pub-3940256099942544/5224354917"; // Default Test ID
 
         [Header("Rewarded Ad Units (waterfall)")]
@@ -105,21 +129,20 @@ namespace EasyAdMob
         // fills, and only a fully exhausted chain falls through to the exponential retry
         // timer (which then retries the whole chain from the top).
         //
-        // HideInInspector because Editor/AdManagerEditor draws this as its own
-        // drag-to-reorder list bound to the same serialized property name.
-        [HideInInspector]
+        // Every format owns this same pair of fields; only rewarded ships with more than
+        // one id configured out of the box, and the other three are one toggle away from
+        // exactly the same behaviour.
+        [SerializeField] private bool useRewardedWaterfall = false;
         [SerializeField] private string[] rewardedAdUnitIds = { RewardedWaterfallDefaultUnitId };
-
-        // The legacy single-unit value the waterfall was last promoted from, recorded so
-        // the promotion cannot happen twice for the same write. Without it, an emptied
-        // chain would simply be re-filled from the legacy field on every deserialize,
-        // undoing a deliberate "no rewarded units" choice.
-        [HideInInspector]
-        [SerializeField] private string rewardedAdUnitIdMigrationSource = "";
 
         [Header("Rewarded Interstitial Settings")]
         [SerializeField] private string rewardedInterstitialAdUnitId = "ca-app-pub-3940256099942544/5354046379"; // Default Test ID
         [SerializeField] private bool loadRewardedInterstitialOnStart = false;
+
+        [Header("Rewarded Interstitial Ad Units (waterfall)")]
+        // Same pair as the banner: see useBannerWaterfall and bannerAdUnitIds.
+        [SerializeField] private bool useRewardedInterstitialWaterfall = false;
+        [SerializeField] private string[] rewardedInterstitialAdUnitIds = { RewardedInterstitialWaterfallDefaultUnitId };
 
         [Header("Privacy & Consent")]
         // Off by default so existing projects behave exactly as before. When on (and
@@ -139,19 +162,29 @@ namespace EasyAdMob
         [SerializeField] private float simulatedAdDuration = 2f;
 
         // ===================== UNIT WATERFALL MIGRATION =====================
-        // AdManager used to hold exactly ONE rewarded ad unit id (rewardedAdUnitId
-        // above). The waterfall replaced that with an ordered chain, and every
-        // scene/prefab saved by an older version of this package still stores only the
-        // single string - Unity would otherwise deserialize them with the array left at
-        // its field initializer (Google's test id), which would silently point an
-        // existing project's rewarded ads at the wrong ad unit.
+        // AdManager used to hold exactly ONE ad unit id per format (bannerAdUnitId,
+        // interstitialAdUnitId, rewardedAdUnitId and rewardedInterstitialAdUnitId above).
+        // The waterfalls replaced those with ordered chains, and every scene/prefab saved
+        // by an older version of this package still stores only the single strings -
+        // Unity would otherwise deserialize them with each array left at its field
+        // initializer (Google's test id), which would silently point an existing
+        // project's ads at the wrong ad unit.
         //
         // These two callbacks heal that the first time such a scene is loaded, by
-        // promoting the stored string into the waterfall's first slot. The legacy field
-        // is deliberately NEVER deleted - not from this file, and not from saved scenes:
-        // Unity writes it straight back out untouched, so every future clone of an old
+        // promoting each stored string into its own format's chain. The legacy fields
+        // are deliberately NEVER deleted - not from this file, and not from saved scenes:
+        // Unity writes them straight back out untouched, so every future clone of an old
         // scene heals itself the same way on its own first load and no manual fix-up
         // pass over existing scenes is ever needed.
+
+        // The legacy single-unit value each format's chain was last promoted from,
+        // indexed by AdFormat, recorded so the promotion cannot happen twice for the same
+        // write. Without it, an emptied chain would simply be re-filled from the legacy
+        // field on every deserialize, undoing a deliberate "no units" choice.
+        // [HideInInspector] because AdManagerEditor draws nothing for it: it is pure
+        // migration bookkeeping, and a designer has nothing to configure here.
+        [HideInInspector]
+        [SerializeField] private string[] adUnitMigrationSources = new string[AdFormatCount];
 
         // Nothing to do here: the migration only ever reads serialized state, and
         // ISerializationCallbackReceiver demands both halves of the pair.
@@ -161,61 +194,121 @@ namespace EasyAdMob
 
         public void OnAfterDeserialize()
         {
+            // All four formats heal the same way, in the same order every time: a scene
+            // written before a format's waterfall existed carries that format's singular
+            // string and nothing else, and the chain it deserializes into therefore holds
+            // only the untouched test-id default - the one state a legacy value is allowed
+            // to be promoted into.
+            PromoteLegacyUnit(AdFormat.Banner);
+            PromoteLegacyUnit(AdFormat.Interstitial);
+            PromoteLegacyUnit(AdFormat.Rewarded);
+            PromoteLegacyUnit(AdFormat.RewardedInterstitial);
+        }
+
+        // Promotes one format's legacy single-unit value into that format's chain, if and
+        // only if nothing in the chain is the user's own choice yet. The rewarded path
+        // behaved exactly like this before the other three formats grew waterfalls, so it
+        // keeps working without change.
+        private void PromoteLegacyUnit(AdFormat format)
+        {
+            string legacyUnit = SingularUnitId(format);
+
             // Nothing to promote. Either the project was configured after the waterfall
             // existed (empty legacy field), or this exact value was already promoted:
             // promoting it again would only undo whatever the user deliberately did to
             // the chain afterwards - which is also what keeps a chain the user emptied
             // on purpose from being silently re-filled on every deserialize.
-            if (string.IsNullOrEmpty(rewardedAdUnitId)
-                || rewardedAdUnitId == rewardedAdUnitIdMigrationSource)
+            if (string.IsNullOrEmpty(legacyUnit)
+                || legacyUnit == MigrationSource(format))
             {
                 return;
             }
 
             // Still on the field initializer's default, i.e. nobody ever put a real unit
             // id in the legacy field - a project that only ever used the waterfall.
-            if (rewardedAdUnitId == RewardedWaterfallDefaultUnitId)
+            if (legacyUnit == WaterfallDefaultUnitId(format))
             {
+                return;
+            }
+
+            // Adopt an older promotion instead of repeating it. The version that first
+            // promoted a legacy value into the chain recorded no source (per-format
+            // records are new here), so on its very first deserialize such a scene looks
+            // like a fresh promotion candidate: a chain the user then emptied on purpose
+            // would be silently re-filled, which is the one thing the source record exists
+            // to prevent. Recording it is enough - the chain is already right - and it
+            // leaves the promoted-into-chain behaviour of every existing project exactly
+            // as it was.
+            if (ChainContains(format, legacyUnit))
+            {
+                adUnitMigrationSources[(int)format] = legacyUnit;
                 return;
             }
 
             // Only promote into a chain the user has not taken ownership of yet. A chain
             // holding anything other than the untouched default (or the value this
             // migration itself wrote last) is a deliberate configuration, and it wins.
-            if (RewardedChainIsUserConfigured())
+            if (ChainIsUserConfigured(format))
             {
                 return;
             }
 
-            rewardedAdUnitIds = new[] { rewardedAdUnitId };
-            rewardedAdUnitIdMigrationSource = rewardedAdUnitId;
+            SetChain(format, new[] { legacyUnit });
+            adUnitMigrationSources[(int)format] = legacyUnit;
 
             Debug.LogWarning(
-                $"[AdManager] Migrated the legacy single rewarded ad unit id ('{rewardedAdUnitId}') into the 'Rewarded Ad Units (waterfall)' list as its first unit. The old field is kept in the scene only so future clones heal themselves the same way."
+                $"[AdManager] Migrated the legacy single {FormatSuffix(format)} ad unit id ('{legacyUnit}') into the '{WaterfallListName(format)}' list as its first unit. The old field is kept in the scene only so future clones heal themselves the same way."
             );
         }
 
         // True when the chain holds at least one unit the user chose, as opposed to the
         // field initializer's default or the value this migration promoted earlier. An
-        // entirely empty (or all null/empty) chain is therefore NOT user configured,
-        // which is what still lets a project that never touched the list be healed.
-        private bool RewardedChainIsUserConfigured()
+        // entirely empty (or all null/empty) chain is therefore NOT user configured, and a
+        // single-element chain holding that format's untouched test-id default is not
+        // either - which is exactly the state a pre-waterfall scene deserializes into, and
+        // what still lets such a project be healed.
+        private bool ChainIsUserConfigured(AdFormat format)
         {
-            if (rewardedAdUnitIds == null)
+            string[] chain = ChainFor(format);
+            if (chain == null)
             {
                 return false;
             }
 
-            foreach (string unit in rewardedAdUnitIds)
+            string defaultUnitId = WaterfallDefaultUnitId(format);
+            string migrationSource = MigrationSource(format);
+
+            foreach (string unit in chain)
             {
                 if (string.IsNullOrEmpty(unit)
-                    || unit == RewardedWaterfallDefaultUnitId
-                    || unit == rewardedAdUnitIdMigrationSource)
+                    || unit == defaultUnitId
+                    || unit == migrationSource)
                 {
                     continue;
                 }
 
                 return true;
+            }
+
+            return false;
+        }
+
+        // Whether the legacy value is already sitting in the chain, i.e. an older build
+        // promoted it here and this migration only has to take note of that.
+        private bool ChainContains(AdFormat format, string unit)
+        {
+            string[] chain = ChainFor(format);
+            if (chain == null)
+            {
+                return false;
+            }
+
+            foreach (string entry in chain)
+            {
+                if (entry == unit)
+                {
+                    return true;
+                }
             }
 
             return false;
@@ -259,11 +352,38 @@ namespace EasyAdMob
         // One waterfall position per format: the index, inside that format's unit chain
         // (see UnitsFor), of the unit currently being requested. It is advanced by a
         // failed load (falling through to the next unit down the chain, with no backoff
-        // delay) and rewound to 0 by every explicit request - which means a post-show
-        // reload starts over at the best-paying unit again, so every impression chases
-        // the top of the chain first. Kept as a plain array rather than on the platform
+        // delay) and set by every explicit request - normally to 0, so the best-paying unit
+        // gets the first shot, but to the last unit that filled when the format remembers
+        // one (see lastFilledUnitIndex). Kept as a plain array rather than on the platform
         // because it is control flow, not SDK state.
         private readonly int[] waterfallIndex = new int[AdFormatCount];
+
+        // Which unit of each format's chain actually filled most recently, indexed the
+        // same way as waterfallIndex, or -1 when that format has no remembered fill.
+        // Read once, by RequestLoad: instead of always rewinding to the top, an explicit
+        // request resumes from the unit that last filled, so a chain where unit 1 is dry
+        // and unit 2 keeps filling does not spend a request and a few hundred
+        // milliseconds re-walking unit 1 on every single reload.
+        //
+        // The trade-off is honest and deliberate: while a cheaper unit keeps filling, the
+        // best-priced one is no longer being chased on every impression - it only gets
+        // another shot when the chain is fully exhausted (which clears the index) or when
+        // the remembered index stops being a valid position in the chain. A unit that
+        // stops filling entirely self-corrects through the normal exhaustion path; a unit
+        // that merely gets worse priced does not, until then.
+        private readonly int[] lastFilledUnitIndex = new int[AdFormatCount] { -1, -1, -1, -1 };
+
+        // Which in-flight load attempt this format is on, bumped by IssueLoad on every
+        // request it issues and carried down to the platform and back on the load
+        // callbacks. Loads are asynchronous and a format can have more than one in flight
+        // (a second load kicked off while the first is still pending), so without this the
+        // SDK would deliver whichever callback lands LAST, not whichever request is
+        // NEWEST - an old ad could overwrite a newer one, and one stale failure could
+        // advance the waterfall for a request that was already superseded. A callback
+        // whose generation is no longer current is dropped by the HandleAd...
+        // methods below. Zero is never a valid generation, so it is also the value a
+        // format that has never issued a load carries.
+        private readonly int[] loadGeneration = new int[AdFormatCount];
 
         // The fullscreen ad that is currently on screen, if any. Only one can exist at
         // a time (Show consumes the ad object), so a single slot is enough to remember
@@ -628,11 +748,10 @@ namespace EasyAdMob
 
             // Whatever the outcome, top the slot back up so the next show is likely to
             // be ready immediately. This goes through RequestLoad, which rewinds the
-            // waterfall to its first unit - i.e. the reload after an impression starts
-            // over at the best-paying unit rather than staying on whatever the last one
-            // happened to fill. That is deliberate: it is how every impression keeps
-            // getting a first shot at the top of the chain, and a chain that has just
-            // been exhausted by failures gets the same clean restart.
+            // waterfall to the unit that last filled (see lastFilledUnitIndex) - i.e. the
+            // reload after an impression resumes on whatever unit can actually be relied
+            // on rather than paying for another walk over the dry ones above it, and a
+            // format that has never filled still starts at the top.
             RequestLoad(format);
         }
 
@@ -650,14 +769,33 @@ namespace EasyAdMob
             RequestLoad(format);
         }
 
-        private void HandleAdLoaded(AdFormat format)
+        // A load came back filled. generation is the attempt this callback belongs to: any
+        // value other than the one currently in flight for this format is a stale
+        // callback from a superseded request, and answering it here would resolve the
+        // wrong request.
+        private void HandleAdLoaded(AdFormat format, int generation)
         {
+            if (generation != loadGeneration[(int)format])
+            {
+                // Deliberately not a warning: with the SDK delivering whichever callback
+                // lands last, a superseded load is a normal occurrence, and a warning for
+                // it would train the reader to ignore warnings.
+                Debug.Log($"[AdManager] Ignored a stale {FormatSuffix(format)} load-success callback (generation {generation}) - this format is now on generation {loadGeneration[(int)format]}.");
+                return;
+            }
+
             // A filled slot means any pending retry is pointless - cancel it, so a
             // format can never hold a live ad and a retry timer at the same time. The
             // backoff also rewinds here, so the next failure starts from 2s rather than
             // inheriting whatever step an earlier outage reached.
             CancelPendingRetry(format);
             retryBackoffStep[(int)format] = 0;
+
+            // Remember which unit filled, so the next explicit request can resume from it
+            // instead of re-walking the whole chain (see lastFilledUnitIndex). Read
+            // straight off waterfallIndex, which IssueLoad already clamped into range for
+            // the very request this callback belongs to.
+            lastFilledUnitIndex[(int)format] = waterfallIndex[(int)format];
 
             if (format == AdFormat.Banner)
             {
@@ -681,8 +819,17 @@ namespace EasyAdMob
             }
         }
 
-        private void HandleAdLoadFailed(AdFormat format, string message)
+        private void HandleAdLoadFailed(AdFormat format, int generation, string message)
         {
+            // Same guard as HandleAdLoaded: a failure from a superseded request describes
+            // an attempt nobody is waiting on any more, and acting on it would fall
+            // through (or exhaust) the chain for a request that was already replaced.
+            if (generation != loadGeneration[(int)format])
+            {
+                Debug.Log($"[AdManager] Ignored a stale {FormatSuffix(format)} load-failure callback (generation {generation}) - this format is now on generation {loadGeneration[(int)format]}.");
+                return;
+            }
+
             // One warning per failure, carrying the SDK's own message and the unit it
             // came from - with a waterfall in play "which unit" is now the difference
             // between "nothing is filling at all" and "this one unit had no fill, try the
@@ -713,6 +860,13 @@ namespace EasyAdMob
                 return;
             }
 
+            // Every unit had its turn and none of them filled, so whatever unit filled
+            // last is stale knowledge: nothing in this chain can be relied on right now.
+            // Forgetting it is the only thing that makes the caching in
+            // lastFilledUnitIndex self-correct, and it is what sends the next cycle back
+            // to the top of the chain rather than parking on the same unit forever.
+            lastFilledUnitIndex[(int)format] = -1;
+
             if (!IsFormatEnabled(format))
             {
                 // The developer switched this format off, so no automatic retry is
@@ -732,14 +886,25 @@ namespace EasyAdMob
 
         // The single place that asks the platform for an ad. Every explicit path funnels
         // through here - startup, the post-show reload, a manual Load...Ad - so an
-        // explicit request always rewinds the backoff to its first step. It also rewinds
-        // the waterfall to its first unit, so an explicit request always offers the
-        // best-paying unit the first shot.
+        // explicit request always rewinds the backoff to its first step. It also sets the
+        // waterfall, which normally means "offer the best-paying unit the first shot"
+        // (waterfallIndex 0) but resumes from the unit that last filled whenever the
+        // format already knows of one - see lastFilledUnitIndex for why, and for the
+        // trade-off that buys.
         private void RequestLoad(AdFormat format)
         {
             CancelPendingRetry(format);
             retryBackoffStep[(int)format] = 0;
-            waterfallIndex[(int)format] = 0;
+
+            int remembered = lastFilledUnitIndex[(int)format];
+            if (remembered < 0 || remembered >= UnitsFor(format).Length)
+            {
+                // No remembered fill for this format yet, or the chain it remembered has
+                // shrunk underneath it - start over at the top in both cases.
+                remembered = 0;
+            }
+
+            waterfallIndex[(int)format] = remembered;
             IssueLoad(format);
         }
 
@@ -767,7 +932,8 @@ namespace EasyAdMob
             {
                 Debug.LogError(
                     $"[AdManager] No ad unit id configured for {FormatSuffix(format)}, so no {FormatSuffix(format)} ad can be loaded. " +
-                    $"Rewarded ads take their ids from the 'Rewarded Ad Units (waterfall)' list."
+                    $"Fill in '{FormatSuffix(format)} Ad Unit Id' (and leave 'Use {FormatSuffix(format)} Waterfall' off), " +
+                    $"or add a unit to the '{WaterfallListName(format)}' list."
                 );
                 return;
             }
@@ -777,25 +943,29 @@ namespace EasyAdMob
             int index = Mathf.Clamp(waterfallIndex[(int)format], 0, units.Length - 1);
             waterfallIndex[(int)format] = index;
 
-            platform.RequestLoad(format, units[index]);
+            // Bump the generation BEFORE handing the request over, so the value the
+            // platform echoes back on its callbacks is the one this request owns and every
+            // earlier in-flight load is immediately superseded. Never bumped when the load
+            // is skipped above: there is no request whose callbacks need superseding then.
+            loadGeneration[(int)format]++;
+
+            platform.RequestLoad(format, units[index], loadGeneration[(int)format]);
         }
 
-        // The ordered unit chain for a format, with null/empty entries dropped and the
-        // configured order kept. Written once for all four formats so the single-unit
-        // ones only need to hand their own field to SingleUnit to grow a waterfall too.
+        // The ordered unit chain a format resolves to for a load. Every format is
+        // configured the same two ways: with its own use...Waterfall toggle ON it walks
+        // its own chain (null/empty entries dropped, configured order kept), and with the
+        // toggle OFF - the default, and the only state a pre-waterfall scene can
+        // deserialize into - it resolves its single ...AdUnitId exactly as it always did.
+        // NormalizeUnitChain and SingleUnit are what keep all four formats on the same
+        // code path, so a single-unit format is one toggle away from a real waterfall.
+        // Never returns null; an all-empty chain yields new string[0], which IssueLoad
+        // reports and skips.
         private string[] UnitsFor(AdFormat format)
         {
-            switch (format)
-            {
-                case AdFormat.Banner:
-                    return SingleUnit(bannerAdUnitId);
-                case AdFormat.Interstitial:
-                    return SingleUnit(interstitialAdUnitId);
-                case AdFormat.Rewarded:
-                    return NormalizeUnitChain(rewardedAdUnitIds);
-                default:
-                    return SingleUnit(rewardedInterstitialAdUnitId);
-            }
+            return UseWaterfall(format)
+                ? NormalizeUnitChain(ChainFor(format))
+                : SingleUnit(SingularUnitId(format));
         }
 
         // A one-element chain, so a format with a single unit runs through exactly the
@@ -1019,6 +1189,116 @@ namespace EasyAdMob
 
         // ===================== FORMAT HELPERS =====================
 
+        // The per-format field plumbing. Each of the four formats configures the same
+        // four things - one single unit id, one chain, one waterfall toggle, one test-id
+        // default - and every piece of shared control flow (UnitsFor, the migration, the
+        // error message in IssueLoad) reaches them through these accessors instead of
+        // its own switch, so the four formats can never drift apart.
+
+        // The serialized chain field itself, i.e. the raw array the Inspector edits - not
+        // normalized, so it can still be null or hold blank entries.
+        private string[] ChainFor(AdFormat format)
+        {
+            switch (format)
+            {
+                case AdFormat.Banner:
+                    return bannerAdUnitIds;
+                case AdFormat.Interstitial:
+                    return interstitialAdUnitIds;
+                case AdFormat.Rewarded:
+                    return rewardedAdUnitIds;
+                default:
+                    return rewardedInterstitialAdUnitIds;
+            }
+        }
+
+        // Writes a chain back, which only the migration does: promoting the legacy
+        // single-unit value into the first slot.
+        private void SetChain(AdFormat format, string[] units)
+        {
+            switch (format)
+            {
+                case AdFormat.Banner:
+                    bannerAdUnitIds = units;
+                    break;
+                case AdFormat.Interstitial:
+                    interstitialAdUnitIds = units;
+                    break;
+                case AdFormat.Rewarded:
+                    rewardedAdUnitIds = units;
+                    break;
+                default:
+                    rewardedInterstitialAdUnitIds = units;
+                    break;
+            }
+        }
+
+        // The single unit id a format uses while its waterfall toggle is off. The four
+        // fields keep their exact serialized names forever (see the migration section):
+        // every scene written before the waterfalls existed stores exactly these.
+        private string SingularUnitId(AdFormat format)
+        {
+            switch (format)
+            {
+                case AdFormat.Banner:
+                    return bannerAdUnitId;
+                case AdFormat.Interstitial:
+                    return interstitialAdUnitId;
+                case AdFormat.Rewarded:
+                    return rewardedAdUnitId;
+                default:
+                    return rewardedInterstitialAdUnitId;
+            }
+        }
+
+        // Whether this format resolves its chain or its single unit.
+        private bool UseWaterfall(AdFormat format)
+        {
+            switch (format)
+            {
+                case AdFormat.Banner:
+                    return useBannerWaterfall;
+                case AdFormat.Interstitial:
+                    return useInterstitialWaterfall;
+                case AdFormat.Rewarded:
+                    return useRewardedWaterfall;
+                default:
+                    return useRewardedInterstitialWaterfall;
+            }
+        }
+
+        // The untouched test-id default for a format, i.e. the value a chain (or a legacy
+        // single field) holds when nobody has configured that format yet.
+        private static string WaterfallDefaultUnitId(AdFormat format)
+        {
+            switch (format)
+            {
+                case AdFormat.Banner:
+                    return BannerWaterfallDefaultUnitId;
+                case AdFormat.Interstitial:
+                    return InterstitialWaterfallDefaultUnitId;
+                case AdFormat.Rewarded:
+                    return RewardedWaterfallDefaultUnitId;
+                default:
+                    return RewardedInterstitialWaterfallDefaultUnitId;
+            }
+        }
+
+        // The Inspector name of a format's chain, for log and error messages that have to
+        // point a human at the right list.
+        private static string WaterfallListName(AdFormat format)
+        {
+            return $"{FormatSuffix(format)} Ad Units (waterfall)";
+        }
+
+        // The legacy value this format's chain was last promoted from, or "" when the
+        // migration has never promoted one for it. Never null, so callers can compare
+        // against it directly.
+        private string MigrationSource(AdFormat format)
+        {
+            return adUnitMigrationSources[(int)format] ?? string.Empty;
+        }
+
         // Whether this format is allowed to be (and stay) loaded on its own. It doubles
         // as the retry gate: a disabled format never auto-retries either.
         private bool IsFormatEnabled(AdFormat format)
@@ -1106,7 +1386,13 @@ namespace EasyAdMob
             // id per request instead of owning its own copy, because AdManager is what
             // knows which unit of a format's waterfall is being tried (see UnitsFor) -
             // and which unit failed when a load comes back empty.
-            public abstract void RequestLoad(AdFormat format, string adUnitId);
+            //
+            // generation is that request's generation (see AdManager.loadGeneration): the
+            // platform has to hand it straight back on the load callbacks, which is the
+            // only way AdManager can tell a fresh load's result from a superseded one. It
+            // is a plain value, never platform state - the platform does not own the
+            // counter, it only echoes the number it was given.
+            public abstract void RequestLoad(AdFormat format, string adUnitId, int generation);
 
             // Loaded-but-not-necessarily-showable (the banner uses this; a loaded
             // banner stays "loaded" while hidden).
@@ -1126,8 +1412,25 @@ namespace EasyAdMob
             // Release every native/SDK object without touching the managed callbacks.
             public abstract void TearDown();
 
-            public event Action<AdFormat> LoadSucceeded;
-            public event Action<AdFormat, string> LoadFailed;
+            // LOAD callbacks only: these two carry the generation of the request they answer,
+            // because a load is asynchronous and a second load can be issued while the
+            // first is still in flight, so "which result arrived last" says nothing about
+            // "which request is current". Everything the SDK fires for a specific ad
+            // OBJECT must NOT get a generation parameter, and deliberately does not:
+            //
+            //   AdOpened / AdClosed / RewardEarned / ShowFailed
+            //
+            // Those are attached to one loaded ad at a time (see
+            // AttachFullscreenCallbacks), and that ad object is itself the identity -
+            // there is no way for two of them to be in flight for the same request, and
+            // the show/reward/close sequence always belongs to the ad that was actually
+            // shown. Adding a generation to them would compile, would look harmless, and
+            // would start dropping perfectly good show callbacks the moment a load was
+            // superseded. Do not "helpfully" add one.
+            public event Action<AdFormat, int> LoadSucceeded;
+
+            public event Action<AdFormat, int, string> LoadFailed;
+
             public event Action<AdFormat> AdOpened;
             public event Action<AdFormat> AdClosed;
 
@@ -1140,9 +1443,9 @@ namespace EasyAdMob
             // Events may only be raised from the type that declares them, so the
             // implementations go through these one-line helpers instead of touching the
             // events directly.
-            protected void RaiseLoadSucceeded(AdFormat format) => LoadSucceeded?.Invoke(format);
+            protected void RaiseLoadSucceeded(AdFormat format, int generation) => LoadSucceeded?.Invoke(format, generation);
 
-            protected void RaiseLoadFailed(AdFormat format, string message) => LoadFailed?.Invoke(format, message);
+            protected void RaiseLoadFailed(AdFormat format, int generation, string message) => LoadFailed?.Invoke(format, generation, message);
 
             protected void RaiseAdOpened(AdFormat format) => AdOpened?.Invoke(format);
 
@@ -1203,15 +1506,19 @@ namespace EasyAdMob
                 yield return null;
             }
 
-            public override void RequestLoad(AdFormat format, string adUnitId)
+            public override void RequestLoad(AdFormat format, string adUnitId, int generation)
             {
+                // Cancelling the old coroutine is what stops the previous attempt from
+                // ever reporting back; the generation it was told to echo is what would
+                // have stopped it if it had not been cancelled in time (a coroutine that
+                // is already past its last yield still runs to completion).
                 StopPendingLoad(format);
                 loaded[(int)format] = false;
 
-                pendingLoads[(int)format] = host.StartCoroutine(SimulateLoad(format, adUnitId));
+                pendingLoads[(int)format] = host.StartCoroutine(SimulateLoad(format, adUnitId, generation));
             }
 
-            private IEnumerator SimulateLoad(AdFormat format, string adUnitId)
+            private IEnumerator SimulateLoad(AdFormat format, string adUnitId, int generation)
             {
                 // The simulation stands in for one real request against one real ad unit
                 // id, and the waterfall can walk several of them for the same format in a
@@ -1228,7 +1535,7 @@ namespace EasyAdMob
                 if (failureRate > 0f && UnityEngine.Random.value < failureRate)
                 {
                     Debug.Log($"[EasyAdMob] Editor simulation: {FormatSuffix(format)} load forced to fail (failure rate {failureRate:P0}).");
-                    RaiseLoadFailed(format, $"simulated load failure (failure rate {failureRate:P0}).");
+                    RaiseLoadFailed(format, generation, $"simulated load failure (failure rate {failureRate:P0}).");
                     yield break;
                 }
 
@@ -1247,13 +1554,13 @@ namespace EasyAdMob
                 if (adUnitId != null && adUnitId.IndexOf(SimulatedFailureMarker, StringComparison.OrdinalIgnoreCase) >= 0)
                 {
                     Debug.Log($"[EasyAdMob] Editor simulation: {FormatSuffix(format)} ad unit '{adUnitId}' forced to fail (it contains the simulation failure marker '{SimulatedFailureMarker}').");
-                    RaiseLoadFailed(format, "simulated load failure (unit contains the simulation failure marker).");
+                    RaiseLoadFailed(format, generation, "simulated load failure (unit contains the simulation failure marker).");
                     yield break;
                 }
 
                 loaded[(int)format] = true;
                 Debug.Log($"[EasyAdMob] Editor simulation: {FormatSuffix(format)} ad loaded after {loadDelay:F2}s.");
-                RaiseLoadSucceeded(format);
+                RaiseLoadSucceeded(format, generation);
             }
 
             public override bool IsLoaded(AdFormat format)
@@ -1378,26 +1685,26 @@ namespace EasyAdMob
                 yield return new WaitUntil(() => initialized);
             }
 
-            public override void RequestLoad(AdFormat format, string adUnitId)
+            public override void RequestLoad(AdFormat format, string adUnitId, int generation)
             {
                 switch (format)
                 {
                     case AdFormat.Banner:
-                        LoadBanner(adUnitId);
+                        LoadBanner(adUnitId, generation);
                         break;
                     case AdFormat.Interstitial:
-                        LoadInterstitial(adUnitId);
+                        LoadInterstitial(adUnitId, generation);
                         break;
                     case AdFormat.Rewarded:
-                        LoadRewarded(adUnitId);
+                        LoadRewarded(adUnitId, generation);
                         break;
                     default:
-                        LoadRewardedInterstitial(adUnitId);
+                        LoadRewardedInterstitial(adUnitId, generation);
                         break;
                 }
             }
 
-            private void LoadBanner(string adUnitId)
+            private void LoadBanner(string adUnitId, int generation)
             {
                 // A reload always rebuilds the BannerView from scratch, so a stale view
                 // can never linger behind a failed attempt.
@@ -1417,66 +1724,71 @@ namespace EasyAdMob
                 bannerView.OnBannerAdLoaded += () =>
                 {
                     bannerLoaded = true;
-                    RaiseLoadSucceeded(AdFormat.Banner);
+                    RaiseLoadSucceeded(AdFormat.Banner, generation);
                 };
 
                 bannerView.OnBannerAdLoadFailed += (LoadAdError error) =>
                 {
                     bannerLoaded = false;
-                    RaiseLoadFailed(AdFormat.Banner, error?.GetMessage() ?? "unknown error");
+                    RaiseLoadFailed(AdFormat.Banner, generation, error?.GetMessage() ?? "unknown error");
                 };
 
                 bannerView.LoadAd(new AdRequest());
             }
 
-            private void LoadInterstitial(string adUnitId)
+            // Each of these carries the generation it was issued with through to the
+            // callback, so AdManager can throw away the result of a load that a newer
+            // request has already superseded. Note that this guards only the LOAD
+            // callback: the show/close/reward callbacks are attached to the loaded ad
+            // object itself further down and are deliberately generation-free.
+            private void LoadInterstitial(string adUnitId, int generation)
             {
                 InterstitialAd.Load(adUnitId, new AdRequest(), (InterstitialAd ad, LoadAdError error) =>
                 {
                     if (error != null || ad == null)
                     {
                         interstitialAd = null;
-                        RaiseLoadFailed(AdFormat.Interstitial, error?.GetMessage() ?? "unknown error");
+                        RaiseLoadFailed(AdFormat.Interstitial, generation, error?.GetMessage() ?? "unknown error");
                         return;
                     }
 
                     interstitialAd = ad;
                     AttachFullscreenCallbacks(ad, AdFormat.Interstitial);
-                    RaiseLoadSucceeded(AdFormat.Interstitial);
+                    RaiseLoadSucceeded(AdFormat.Interstitial, generation);
                 });
             }
 
-            private void LoadRewarded(string adUnitId)
+            private void LoadRewarded(string adUnitId, int generation)
             {
                 RewardedAd.Load(adUnitId, new AdRequest(), (RewardedAd ad, LoadAdError error) =>
                 {
                     if (error != null || ad == null)
                     {
                         rewardedAd = null;
-                        RaiseLoadFailed(AdFormat.Rewarded, error?.GetMessage() ?? "unknown error");
+                        RaiseLoadFailed(AdFormat.Rewarded, generation, error?.GetMessage() ?? "unknown error");
                         return;
                     }
 
                     rewardedAd = ad;
                     AttachFullscreenCallbacks(ad, AdFormat.Rewarded);
-                    RaiseLoadSucceeded(AdFormat.Rewarded);
+                    RaiseLoadSucceeded(AdFormat.Rewarded, generation);
                 });
             }
 
-            private void LoadRewardedInterstitial(string adUnitId)
+            private void LoadRewardedInterstitial(string adUnitId, int generation)
             {
                 RewardedInterstitialAd.Load(adUnitId, new AdRequest(), (RewardedInterstitialAd ad, LoadAdError error) =>
                 {
                     if (error != null || ad == null)
                     {
                         rewardedInterstitialAd = null;
-                        RaiseLoadFailed(AdFormat.RewardedInterstitial, error?.GetMessage() ?? "unknown error");
+                        RaiseLoadFailed(AdFormat.RewardedInterstitial, generation, error?.GetMessage() ?? "unknown error");
                         return;
                     }
 
                     rewardedInterstitialAd = ad;
                     AttachFullscreenCallbacks(ad, AdFormat.RewardedInterstitial);
-                    RaiseLoadSucceeded(AdFormat.RewardedInterstitial);
+                    RaiseLoadSucceeded(AdFormat.RewardedInterstitial, generation);
                 });
             }
 
@@ -1617,8 +1929,9 @@ namespace EasyAdMob
                 yield break;
             }
 
-            // Still a no-op: with no SDK there is nothing to load, whatever unit id it is for.
-            public override void RequestLoad(AdFormat format, string adUnitId)
+            // Still a no-op: with no SDK there is nothing to load, whatever unit id or generation
+            // the request happens to carry.
+            public override void RequestLoad(AdFormat format, string adUnitId, int generation)
             {
             }
 

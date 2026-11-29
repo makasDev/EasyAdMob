@@ -813,8 +813,9 @@ namespace EasyAdMob.Editor
 
             SetSerializedString(serializedAdManager, "bannerAdUnitId", bannerId);
             SetSerializedString(serializedAdManager, "interstitialAdUnitId", interstitialId);
-            SetPrimaryAdUnit(serializedAdManager, "rewardedAdUnitIds", rewardedId);
+            SetSerializedString(serializedAdManager, "rewardedAdUnitId", rewardedId);
             SetSerializedString(serializedAdManager, "rewardedInterstitialAdUnitId", rewardedInterstitialId);
+            ApplyAdUnitIdsToWizardValues(serializedAdManager);
 
             if (serializedAdManager.ApplyModifiedProperties())
             {
@@ -933,8 +934,9 @@ namespace EasyAdMob.Editor
 
                     SetSerializedString(serializedAdManager, "bannerAdUnitId", bannerId);
                     SetSerializedString(serializedAdManager, "interstitialAdUnitId", interstitialId);
-                    SetPrimaryAdUnit(serializedAdManager, "rewardedAdUnitIds", rewardedId);
+                    SetSerializedString(serializedAdManager, "rewardedAdUnitId", rewardedId);
                     SetSerializedString(serializedAdManager, "rewardedInterstitialAdUnitId", rewardedInterstitialId);
+                    ApplyAdUnitIdsToWizardValues(serializedAdManager);
 
                     if (serializedAdManager.ApplyModifiedProperties())
                     {
@@ -994,23 +996,51 @@ namespace EasyAdMob.Editor
         }
 
         /// <summary>
-        /// Writes the wizard's rewarded unit into the FIRST slot of the ad unit waterfall
-        /// (<c>rewardedAdUnitIds</c>) instead of replacing the whole chain. The rest of the
-        /// waterfall is the developer's own ranking of their ad units by floor price, which the
-        /// wizard has no business overwriting - "Apply IDs" should refresh the primary unit and
-        /// leave the catch-alls the user curated in place.
+        /// Mirrors the four unit ids the wizard holds into each format's waterfall chain, so the
+        /// chain never disagrees with the singular field that is written alongside it. Both are
+        /// read at runtime: the singular field when a format's "Use ... Waterfall" toggle is off
+        /// (the default), and the chain when it is on. Writing only one of them would leave the
+        /// other stale, and whichever the toggle happens to select would silently win.
         ///
-        /// Falls through to the legacy singular field when the array is absent (a project still on
-        /// an older package layout), so the wizard keeps working across the migration.
+        /// Only the FIRST slot is rewritten. The rest of a chain is the developer's own ranking of
+        /// their units by floor price, which the wizard has no business overwriting - "Apply IDs"
+        /// should refresh the primary unit and leave the catch-alls the user curated in place.
+        /// The toggle itself is never touched: whether a format uses a waterfall is the user's
+        /// call, not the wizard's.
         /// </summary>
-        private void SetPrimaryAdUnit(SerializedObject target, string arrayPropertyName, string value)
+        private void ApplyAdUnitIdsToWizardValues(SerializedObject target)
         {
-            SerializedProperty chain = target.FindProperty(arrayPropertyName);
+            SetPrimaryAdUnit(target, "bannerAdUnitId", "bannerAdUnitIds", bannerId);
+            SetPrimaryAdUnit(target, "interstitialAdUnitId", "interstitialAdUnitIds", interstitialId);
+            SetPrimaryAdUnit(target, "rewardedAdUnitId", "rewardedAdUnitIds", rewardedId);
+            SetPrimaryAdUnit(target, "rewardedInterstitialAdUnitId", "rewardedInterstitialAdUnitIds", rewardedInterstitialId);
+        }
+
+        /// <summary>
+        /// Writes one unit id into a format's chain as its first entry, creating the slot when the
+        /// chain is empty and leaving every other entry where the user put it.
+        /// </summary>
+        private void SetPrimaryAdUnit(
+            SerializedObject target,
+            string singularPropertyName,
+            string chainPropertyName,
+            string value)
+        {
+            // The singular field is written by the caller alongside this, so there is nothing to
+            // do with it here; it stays a parameter so the call sites read as "this id, this
+            // chain" and so the pair cannot drift apart silently.
+            if (string.IsNullOrEmpty(singularPropertyName) || string.IsNullOrEmpty(chainPropertyName))
+            {
+                return;
+            }
+
+            SerializedProperty chain = target.FindProperty(chainPropertyName);
 
             if (chain == null || !chain.isArray)
             {
-                // Older package layout: the waterfall array does not exist yet, so there is no
-                // primary slot to write and the migration on AdManager will seed it later.
+                // Older package layout: this format has no chain yet, so there is no primary
+                // slot to write. The singular field written next to it is still live, so the
+                // format keeps working.
                 return;
             }
 

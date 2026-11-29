@@ -21,7 +21,7 @@
 * **Clean Singleton Architecture:** Call ads anywhere in your codebase with `using EasyAdMob;`.
 * **Delegate Rewards:** Lambda/action callbacks to grant in-game items upon ad completion, with readiness checked internally.
 * **Per-format Load Toggles:** Banner, interstitial and rewarded interstitial each have their own `Load...OnStart` switch, so you only pay for the formats you actually use. A switched-off format is never loaded and its `Show...Ad` simply calls `onAdUnavailable`.
-* **Rewarded Ad Unit Waterfall:** An ordered chain of rewarded ad units, tried top to bottom — first shot at your highest-floor unit, with progressively cheaper catch-alls below it as guaranteed fallback.
+* **Per-format Ad Unit Waterfalls:** Banner, interstitial, rewarded and rewarded interstitial each support an ordered chain of ad units behind their own **Use a waterfall of ad units** checkbox (off by default), tried top to bottom — first shot at your highest-floor unit, with progressively cheaper catch-alls below it as a fallback.
 * **Automatic Retry with Exponential Backoff:** A failed load is retried at `2s → 5s → 15s → 60s → 60s…` per format, one pending attempt at a time, and the backoff rewinds on every explicit load.
 * **UMP Consent Flow:** Optional consent gathering before the SDK initializes, so requests are never fired without the consent the user has given.
 * **Rewards Survive Being Killed Mid-Ad:** A reward earned while the app is being backgrounded or closed is parked in `PlayerPrefs` and handed back to you on the next launch via `OnPendingRewardRecovered`.
@@ -160,23 +160,33 @@ AdManager.Instance.ShowRewardedAd(
 
 ---
 
-## Rewarded Ad Unit Waterfall
+## Ad Unit Waterfalls (All Four Formats)
 
-A rewarded ad unit can go dry for a slice of your players, and a single unit means every request is a coin flip on it filling. Rather than betting on one, `AdManager` walks an **ordered chain** of rewarded ad units, highest floor price first.
+A single ad unit can go dry for a slice of your players, and one unit means every request is a coin flip on it filling. Rather than betting on one, `AdManager` walks an **ordered chain** of ad units, highest floor price first — and every format has one now: **banner, interstitial, rewarded and rewarded interstitial**.
 
-The chain starts at the top:
+Each format's chain sits behind its own **Use a waterfall of ad units** checkbox in the `AdManager` inspector, **off by default**:
+
+* **Checkbox off** — the format uses its original single unit id (`bannerAdUnitId`, `interstitialAdUnitId`, `rewardedAdUnitId`, `rewardedInterstitialAdUnitId`). That is the behaviour the package has always had, and nothing else about the format changes.
+* **Checkbox on** — the format uses its chain instead (`bannerAdUnitIds`, `interstitialAdUnitIds`, `rewardedAdUnitIds`, `rewardedInterstitialAdUnitIds`), and that single unit id is **greyed out** in the Inspector, because it is not what the runtime is reading while the chain is on. It is still shown and still saved, so the value is there untouched when you switch the checkbox back off.
+
+Within a chain, the walk is:
 
 * The **first** entry is your best-priced unit — put your highest floor price there.
 * An entry is only requested when the one **above it failed to load**. The first entry is always the first thing tried; every lower entry exists to catch the ones above it.
 * Each entry further down should be a progressively cheaper catch-all.
-* Every **new** ad attempt restarts from the top, so each impression is a fresh shot at the best price instead of inheriting whatever the last outage reached.
+* Blank entries are allowed and saved, but they are skipped at runtime.
+* **Every new attempt starts from the unit that last filled**, not from the top. The runtime remembers which unit of the chain it is on and picks the walk back up there, instead of walking a unit it already knows is dry again. The next cycle only rewinds to the top once the whole chain has been exhausted — every unit in it failed to load — which is also the only point at which the exponential backoff applies.
+
+That last rule is the trade-off: while a cheaper unit keeps filling, you stop chasing the best-priced one. The chain parks on the unit that last worked rather than walking a unit it already knows is dry again, because that costs a request and more latency every time — and a request that comes back empty only buys you the chance to ask a cheaper unit anyway. Park the best price at the top, keep the chain short, and the waterfall is cheap insurance.
 
 The package cannot read eCPM. The order is nothing more than **your own ranking** of your ad units by floor price, set in the AdMob dashboard. The package trusts the order you give it and is not smart about it — if the chain is wrong it will faithfully try the wrong units in the wrong order.
 
-A worked example, in priority order:
+A worked example, in priority order (shown for the rewarded format; the other three formats work identically):
 
 ```csharp
-// Inspector: AdManager -> Rewarded Ad Unit Waterfall
+// Inspector: AdManager -> Rewarded Settings
+//            "Use a waterfall of ad units" = on
+//            Rewarded Ad Units (waterfall)
 //   [0] "ca-app-pub-XXXXXXXXXXXXXXXX/1111111111"  // highest floor price, tried first
 //   [1] "ca-app-pub-XXXXXXXXXXXXXXXX/2222222222"  // medium floor price
 //   [2] "ca-app-pub-XXXXXXXXXXXXXXXX/3333333333"  // catch-all, tried last
@@ -184,9 +194,13 @@ A worked example, in priority order:
 
 The chain is exhausted only when the **last** unit fails to load. Only then does the exponential backoff apply — a three-unit waterfall does **not** pay the backoff three times.
 
-**Serialized field:** `rewardedAdUnitIds`, an ordered `string[]` on the `AdManager` component. It is `[HideInInspector]` from the default inspector and rendered as a drag-to-reorder list by this package's `AdManagerEditor`, so the order you see in the Inspector is the order the code uses. Blank entries are allowed and saved, but they are skipped at runtime.
+**Serialized fields:** `bannerAdUnitIds`, `interstitialAdUnitIds`, `rewardedAdUnitIds` and `rewardedInterstitialAdUnitIds` — an ordered `string[]` per format on the `AdManager` component, each rendered as a drag-to-reorder list by this package's `AdManagerEditor`, so the order you see in the Inspector is the order the code uses. A chain only takes effect while its format's **Use a waterfall of ad units** checkbox is on. Blank entries are allowed and saved, but they are skipped at runtime.
 
 One honest caveat: every fallback costs its own request, so a chain of two or three units is cheap insurance while a ten-unit one burns requests before it ever finds a fill. If you have server-side mediation available, **AdMob Mediation** does this properly — it compares eCPM across networks on Google's servers instead of on the device — and is the better tool whenever you can use it.
+
+### The Inspector is drawn by the package
+
+`AdManager`'s Inspector is drawn entirely by this package's `AdManagerEditor` — `DrawDefaultInspector` is not used anywhere — so the field order and grouping you see are the package's own (Banner Settings, Interstitial Settings, Rewarded Settings, Rewarded Interstitial Settings, Privacy & Consent, Editor Simulation), not Unity's default serialization order. That is what lets a single ad unit id be greyed out while its format's chain is in use, and what lets the simulation knobs sit behind a **Show simulation settings** checkbox (on by default, so a prefab still carries them between projects) instead of always being on screen. The chains are also deliberately left alone when several `AdManager`s are selected at once: reordering one chain against several different chains would silently clobber the shorter ones, so the list collapses to a note and every other row stays editable across the selection.
 
 ---
 
@@ -257,7 +271,7 @@ When `EASY_ADMOB_GOOGLE_MOBILE_ADS` is defined **and** you are in the Editor, `A
 
 The simulation reproduces the real SDK's timing semantics, including that the reward callback fires **before** the full-screen ad closes (which is the behaviour the pending-reward design relies on). Simulation steps are logged with an `[EasyAdMob] Editor simulation: ...` prefix so they are easy to spot in the console.
 
-Three serialized knobs live under the `Editor Simulation` header (they are ignored on device builds). They are always present in the Inspector so prefabs can carry them between projects:
+Three serialized knobs live under the `Editor Simulation` header (they are ignored on device builds), behind the **Show simulation settings** checkbox (`showEditorSimulationSettings`, on by default) so they stay folded away until you want them:
 
 | Field | Default | Description |
 | --- | --- | --- |
@@ -272,7 +286,7 @@ The simulation only activates when the define is set for the **Editor** target. 
 **Testing the waterfall in the Editor.** `simulatedLoadFailureRate` fails *every* unit, so it can never demonstrate "unit 1 dry, fall through to unit 2". To exercise the fallback chain, put the substring **`FAIL`** in the ad unit id you want to stay dry (any case, anywhere in the string) — that unit fails, the chain falls through to the next one, and the real waterfall logic runs unchanged. With every unit in the chain failing that way, the exponential backoff kicks in exactly as it would on a device.
 
 ```csharp
-// AdManager -> Rewarded Ad Unit Waterfall
+// AdManager -> Rewarded Settings -> Rewarded Ad Units (waterfall)
 [0] "ca-app-pub-XXXXXXXXXXXXXXXX/1111111111"           // fills, gets the impression
 [1] "ca-app-pub-XXXXXXXXXXXXXXXX/2222222222FAIL"        // dry, chain falls through from it
 ```
@@ -289,7 +303,7 @@ Everything below is called as `AdManager.Instance.MethodName(...)`.
 
 | Member | Description |
 | --- | --- |
-| `void LoadBannerAd()` | Loads (or reloads) a banner ad in the background. Called automatically on start only if `loadBannerOnStart` is on, but safe to call manually to pre-load early (which also overrides a disabled toggle). |
+| `void LoadBannerAd()` | Loads (or reloads) a banner ad in the background, requesting `bannerAdUnitId` — or walking the `bannerAdUnitIds` chain when **Use a waterfall of ad units** is on. Called automatically on start only if `loadBannerOnStart` is on, but safe to call manually to pre-load early (which also overrides a disabled toggle). |
 | `bool IsBannerAdReady()` | Returns `true` if a banner has finished loading and is ready to show. |
 | `void ShowBannerAd(Action onAdUnavailable = null)` | Shows the loaded banner. If nothing is loaded and `loadBannerOnStart` is on, starts loading one, invokes `onAdUnavailable` if provided, and does not show anything this call. If `loadBannerOnStart` is off and nothing has been loaded manually, only `onAdUnavailable` is invoked. |
 | `void HideBannerAd()` | Hides the banner without destroying it — it can be shown again later with `ShowBannerAd()`. |
@@ -300,7 +314,7 @@ Everything below is called as `AdManager.Instance.MethodName(...)`.
 
 | Member | Description |
 | --- | --- |
-| `void LoadInterstitialAd()` | Loads (or reloads) an interstitial ad in the background. Called automatically on start and after each show if `loadInterstitialOnStart` is on, but safe to call manually. |
+| `void LoadInterstitialAd()` | Loads (or reloads) an interstitial ad in the background, requesting `interstitialAdUnitId` — or walking the `interstitialAdUnitIds` chain when **Use a waterfall of ad units** is on. Called automatically on start and after each show if `loadInterstitialOnStart` is on, but safe to call manually. |
 | `bool IsInterstitialAdReady()` | Returns `true` if an interstitial is loaded and ready to show. |
 | `void ShowInterstitialAd(Action onAdUnavailable = null)` | Shows the interstitial if ready. If not, starts loading one and invokes `onAdUnavailable` if provided — unless `loadInterstitialOnStart` is off and nothing has been loaded manually, in which case only `onAdUnavailable` is invoked. |
 | `static event Action OnInterstitialAdLoaded` | Fires whenever a new interstitial finishes loading and becomes available. |
@@ -309,7 +323,7 @@ Everything below is called as `AdManager.Instance.MethodName(...)`.
 
 | Member | Description |
 | --- | --- |
-| `void LoadRewardedAd()` | Loads (or reloads) a rewarded ad in the background by walking the ad unit waterfall top-down. Called automatically on start and after each show, but safe to call manually. |
+| `void LoadRewardedAd()` | Loads (or reloads) a rewarded ad in the background, requesting `rewardedAdUnitId` — or walking the `rewardedAdUnitIds` chain top-down when **Use a waterfall of ad units** is on. Called automatically on start and after each show, but safe to call manually. |
 | `bool IsRewardedAdReady()` | Returns `true` if a rewarded ad is loaded and ready to show. |
 | `void ShowRewardedAd(Action onRewardSuccess, Action onAdUnavailable = null)` | Shows the rewarded ad if ready and invokes `onRewardSuccess` once the player has earned the reward **and** closed the ad. If not ready, invokes `onAdUnavailable` instead and starts loading a new one. |
 | `static event Action OnRewardedAdLoaded` | Fires whenever a new rewarded ad finishes loading and becomes available — subscribe to this if you want to react to ad availability changing anywhere in your codebase, rather than polling `IsRewardedAdReady()`. |
@@ -318,7 +332,7 @@ Everything below is called as `AdManager.Instance.MethodName(...)`.
 
 | Member | Description |
 | --- | --- |
-| `void LoadRewardedInterstitialAd()` | Loads (or reloads) a rewarded interstitial ad in the background. Called automatically on start and after each show if `loadRewardedInterstitialOnStart` is on, but safe to call manually. |
+| `void LoadRewardedInterstitialAd()` | Loads (or reloads) a rewarded interstitial ad in the background, requesting `rewardedInterstitialAdUnitId` — or walking the `rewardedInterstitialAdUnitIds` chain when **Use a waterfall of ad units** is on. Called automatically on start and after each show if `loadRewardedInterstitialOnStart` is on, but safe to call manually. |
 | `bool IsRewardedInterstitialAdReady()` | Returns `true` if a rewarded interstitial is loaded and ready to show. |
 | `void ShowRewardedInterstitialAd(Action onRewardSuccess, Action onAdUnavailable = null)` | Shows the ad if ready and invokes `onRewardSuccess` once the player has earned the reward **and** closed the ad. If not ready, invokes `onAdUnavailable` instead and starts loading a new one — unless `loadRewardedInterstitialOnStart` is off and nothing has been loaded manually, in which case only `onAdUnavailable` is invoked. |
 | `void ShowRewardedInterstitialAd()` | Convenience overload — same as above with no callbacks, for cases where you don't need to know the outcome. |
