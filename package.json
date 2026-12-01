@@ -1,6 +1,6 @@
 {
   "name": "com.makasdev.easyadmob",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "displayName": "EasyAdMob",
   "description": "A simple, light wrapper to quickly load and display Google Mobile Ads (Banner, Interstitial, Rewarded).",
   "license": "LicenseRef-EasyAdMob",

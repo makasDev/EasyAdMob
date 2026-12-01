@@ -22,6 +22,7 @@
 * **Delegate Rewards:** Lambda/action callbacks to grant in-game items upon ad completion, with readiness checked internally.
 * **Per-format Load Toggles:** Banner, interstitial and rewarded interstitial each have their own `Load...OnStart` switch, so you only pay for the formats you actually use. A switched-off format is never loaded and its `Show...Ad` simply calls `onAdUnavailable`.
 * **Per-format Ad Unit Waterfalls:** Banner, interstitial, rewarded and rewarded interstitial each support an ordered chain of ad units behind their own **Use a waterfall of ad units** checkbox (off by default), tried top to bottom — first shot at your highest-floor unit, with progressively cheaper catch-alls below it as a fallback.
+* **Optional Rewarded Preloading:** Tick **Preload all rewarded units** (off by default) and every rewarded unit loads at start-up and is kept warm. A tap shows the first unit in the list that is ready, only the unit that was used reloads after a watch, and an unused unit refreshes itself when its ad expires.
 * **Automatic Retry with Exponential Backoff:** A failed load is retried at `2s → 5s → 15s → 60s → 60s…` per format, one pending attempt at a time, and the backoff rewinds on every explicit load.
 * **UMP Consent Flow:** Optional consent gathering before the SDK initializes, so requests are never fired without the consent the user has given.
 * **Rewards Survive Being Killed Mid-Ad:** A reward earned while the app is being backgrounded or closed is parked in `PlayerPrefs` and handed back to you on the next launch via `OnPendingRewardRecovered`.
@@ -169,6 +170,8 @@ Each format's chain sits behind its own **Use a waterfall of ad units** checkbox
 * **Checkbox off** — the format uses its original single unit id (`bannerAdUnitId`, `interstitialAdUnitId`, `rewardedAdUnitId`, `rewardedInterstitialAdUnitId`). That is the behaviour the package has always had, and nothing else about the format changes.
 * **Checkbox on** — the format uses its chain instead (`bannerAdUnitIds`, `interstitialAdUnitIds`, `rewardedAdUnitIds`, `rewardedInterstitialAdUnitIds`), and that single unit id is **greyed out** in the Inspector, because it is not what the runtime is reading while the chain is on. It is still shown and still saved, so the value is there untouched when you switch the checkbox back off.
 
+The rewarded format has one extra option on top of this, described in [Preloading every unit](#preloading-every-unit) below. It is off by default too, and with it off the rewarded format behaves exactly as described on this page.
+
 Within a chain, the walk is:
 
 * The **first** entry is your best-priced unit — put your highest floor price there.
@@ -198,9 +201,28 @@ The chain is exhausted only when the **last** unit fails to load. Only then does
 
 One honest caveat: every fallback costs its own request, so a chain of two or three units is cheap insurance while a ten-unit one burns requests before it ever finds a fill. If you have server-side mediation available, **AdMob Mediation** does this properly — it compares eCPM across networks on Google's servers instead of on the device — and is the better tool whenever you can use it.
 
+### Preloading every unit
+
+A waterfall answers "which unit should be asked next?". Preloading answers a different question — "which units are already sitting there, ready?" — and it is a **separate mode for the rewarded format only**, off by default. With it off, the rewarded format behaves exactly as described above: one ad, and the **Use a waterfall of ad units** checkbox deciding single unit versus walk-the-chain.
+
+Tick **Preload all rewarded units** (`preloadAllRewardedUnits`, header `Rewarded Settings`, default `false`) and the rewarded format switches to a cache of its own:
+
+* **Load once, keep warm.** At start-up every unit in `rewardedAdUnitIds` loads — each one its own request, each one on its own retry.
+* **Show the best one that is ready.** `ShowRewardedAd()` shows the **first unit in the list that is ready**, so your highest-floor unit gets the impression whenever it can fill. There is no walk to make and nothing to wait for.
+* **`IsRewardedAdReady()` is true if *any* unit is ready.**
+* **A dead unit is nobody else's problem.** A unit that fails keeps retrying on its own ladder — `2s → 5s → 15s → 60s`, then the delay doubling up to `rewardedRetryMaxBackoffSeconds` (default `900`) — while the rest of the list carries on unaffected. Set `rewardedGiveUpAfterFailures` (default `0`, i.e. never give up) and a unit that fails that many times in a row stops retrying entirely.
+* **Only the unit that was used reloads.** After a watched impression the unit that served it reloads and the unused ones are left alone. That is the cheap path: reloading every unit after each watch would cost one request per unit per impression — three units, three requests — instead of the one that reloading only the used unit costs.
+* **Unused units refresh themselves.** A loaded rewarded ad is only good for about an hour, so a unit whose ad has been sitting ready longer than `rewardedAdExpirySeconds` (default `3600`) quietly reloads itself, one unit at a time.
+
+In the Inspector, preloading also **greys out** both `rewardedAdUnitId` and the **Use a waterfall of ad units** checkbox: the list is what the format resolves to now. Both stay visible and still save, exactly as they do for the waterfall.
+
+That hour is not a number this package invented. Google's own [Unity rewarded-ads documentation](https://developers.google.com/admob/unity/rewarded) suggests using ad load calls "to build up a cache of preloaded ads before you intend to show them, so that ads can be shown with zero latency when needed", and goes on: "ads expire after an hour, you should clear this cache and reload with new ads every hour". `rewardedAdExpirySeconds` is that guidance made configurable, not an interval the package picked for itself.
+
+The one honest warning: preloading means more requests, and a unit whose floor price is set above what advertisers actually pay for your players will never fill. Such a unit becomes a slow request generator — the ladder caps it at roughly four requests an hour — and `rewardedGiveUpAfterFailures` is the switch that stops it entirely. Order the list by how likely each unit is to fill *for your players*, keep it short, and only put floors you have actually seen paid.
+
 ### The Inspector is drawn by the package
 
-`AdManager`'s Inspector is drawn entirely by this package's `AdManagerEditor` — `DrawDefaultInspector` is not used anywhere — so the field order and grouping you see are the package's own (Banner Settings, Interstitial Settings, Rewarded Settings, Rewarded Interstitial Settings, Privacy & Consent, Editor Simulation), not Unity's default serialization order. That is what lets a single ad unit id be greyed out while its format's chain is in use, and what lets the simulation knobs sit behind a **Show simulation settings** checkbox (on by default, so a prefab still carries them between projects) instead of always being on screen. The chains are also deliberately left alone when several `AdManager`s are selected at once: reordering one chain against several different chains would silently clobber the shorter ones, so the list collapses to a note and every other row stays editable across the selection.
+`AdManager`'s Inspector is drawn entirely by this package's `AdManagerEditor` — `DrawDefaultInspector` is not used anywhere — so the field order and grouping you see are the package's own (Banner Settings, Interstitial Settings, Rewarded Settings, Rewarded Interstitial Settings, Privacy & Consent, Retry & Expiry, Editor Simulation), not Unity's default serialization order. That is what lets a single ad unit id be greyed out while its format's chain is in use — and lets the rewarded single unit id and its waterfall checkbox grey out together while every unit is being preloaded instead — and what lets the simulation knobs sit behind a **Show simulation settings** checkbox (on by default, so a prefab still carries them between projects) instead of always being on screen. The chains are also deliberately left alone when several `AdManager`s are selected at once: reordering one chain against several different chains would silently clobber the shorter ones, so the list collapses to a note and every other row stays editable across the selection.
 
 ---
 
@@ -213,6 +235,17 @@ If a load fails, the format's slot stays empty and a retry is scheduled with an 
 * The backoff **rewinds to the 2s step** whenever an explicit load happens: at startup, after an ad is shown and closed, and on every manual `Load...Ad()` call — so a fresh request always gets the first step back instead of inheriting whatever hour-long wait an earlier outage reached.
 * Retries are tied to the same `MonoBehaviour` as the singleton, so they survive scene loads, and everything is stopped in `OnDestroy`.
 * A format whose `Load...OnStart` toggle is off is never retried — see above.
+
+The rewarded format is the only one that can hold several units at once, so it is the only one with these knobs. In the waterfall mode a unit that fails simply falls through to the next one (see above); the per-unit ladder belongs to the **Preload all rewarded units** mode, where every unit is a load of its own and each one climbs the ladder on its own — `2s → 5s → 15s → 60s`, then doubling up to the maximum.
+
+They live under the **Retry & Expiry** header in the Inspector (`rewardedAdExpirySeconds` is only drawn there while preloading is on, because it does nothing otherwise):
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `preloadAllRewardedUnits` | `false` | Off by default. On, every unit in `rewardedAdUnitIds` loads at start-up and is kept warm; a tap shows the first ready unit, only the unit that was used reloads after a watch, and an unused unit refreshes itself when its ad expires. Off, the rewarded format behaves exactly as before. |
+| `rewardedAdExpirySeconds` | `3600` | How long a loaded rewarded ad stays showable before it refreshes itself, while preloading is on. |
+| `rewardedRetryMaxBackoffSeconds` | `900` | The ceiling of the per-unit retry ladder: 2s, 5s, 15s, 60s, then doubling up to this value. |
+| `rewardedGiveUpAfterFailures` | `0` | How many failures in a row it takes before that unit stops retrying entirely. `0` means never give up. |
 
 ---
 
@@ -323,9 +356,9 @@ Everything below is called as `AdManager.Instance.MethodName(...)`.
 
 | Member | Description |
 | --- | --- |
-| `void LoadRewardedAd()` | Loads (or reloads) a rewarded ad in the background, requesting `rewardedAdUnitId` — or walking the `rewardedAdUnitIds` chain top-down when **Use a waterfall of ad units** is on. Called automatically on start and after each show, but safe to call manually. |
-| `bool IsRewardedAdReady()` | Returns `true` if a rewarded ad is loaded and ready to show. |
-| `void ShowRewardedAd(Action onRewardSuccess, Action onAdUnavailable = null)` | Shows the rewarded ad if ready and invokes `onRewardSuccess` once the player has earned the reward **and** closed the ad. If not ready, invokes `onAdUnavailable` instead and starts loading a new one. |
+| `void LoadRewardedAd()` | Loads (or reloads) a rewarded ad in the background, requesting `rewardedAdUnitId` — or walking the `rewardedAdUnitIds` chain top-down — when **Use a waterfall of ad units** is on. With **Preload all rewarded units** on instead, it requests from the `rewardedAdUnitIds` list — at start-up, every unit in it — and the single `rewardedAdUnitId` is not used. Called automatically on start and after each show, but safe to call manually. |
+| `bool IsRewardedAdReady()` | Returns `true` if a rewarded ad is loaded and ready to show — with **Preload all rewarded units** on, that means *any* unit in the list is ready. |
+| `void ShowRewardedAd(Action onRewardSuccess, Action onAdUnavailable = null)` | Shows the rewarded ad if ready — the first unit in the list that is ready, when preloading — and invokes `onRewardSuccess` once the player has earned the reward **and** closed the ad. If not ready, invokes `onAdUnavailable` instead and starts loading a new one. |
 | `static event Action OnRewardedAdLoaded` | Fires whenever a new rewarded ad finishes loading and becomes available — subscribe to this if you want to react to ad availability changing anywhere in your codebase, rather than polling `IsRewardedAdReady()`. |
 
 ### Rewarded Interstitial

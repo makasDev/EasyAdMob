@@ -1,6 +1,7 @@
 using UnityEngine;
 using System;
 using System.Collections;
+using System.Collections.Generic;
 
 #if EASY_ADMOB_GOOGLE_MOBILE_ADS
 using GoogleMobileAds.Api;
@@ -38,6 +39,14 @@ namespace EasyAdMob
     /// an existing project keeps resolving its single ...AdUnitId exactly as it always
     /// did until its owner deliberately opts that format in. The chain bookkeeping that
     /// walks a format is written once, generically, for all four.
+    ///
+    /// Rewarded can also hold several ads at once, one per unit of its chain
+    /// (preloadAllRewardedUnits, off by default), so a player who taps "watch ad" always
+    /// has something to show even when the best-paying unit has no fill. That adds a
+    /// second dimension to the same control flow: every ad object now lives in a SLOT, and
+    /// the waterfall state (position, generation, retry timer, failure count) is per
+    /// format+slot - banner, interstitial and rewarded interstitial only ever use slot 0,
+    /// so with the toggle off everything behaves exactly as it always did.
     ///
     /// It also implements ISerializationCallbackReceiver, which is what heals projects
     /// that were set up before those waterfalls existed: their scenes still store the
@@ -121,6 +130,29 @@ namespace EasyAdMob
         // same way on its own first load.
         [SerializeField] private string rewardedAdUnitId = "ca-app-pub-3940256099942544/5224354917"; // Default Test ID
 
+        // Preload EVERY unit of the rewarded chain at once - one ad object per unit -
+        // instead of holding a single rewarded ad. With it on, each unit of 'Rewarded Ad
+        // Units (waterfall)' below is requested at startup and kept warm on its own
+        // slot, and a tap shows the first slot in chain order that is ready, so a player
+        // who taps "watch ad" still has something to look at when the best-paying unit
+        // has no fill. Used units and expired units reload individually.
+        //
+        // It deliberately sits under this header next to the chain, because it IMPLIES
+        // the chain: preloading several ads is meaningless when only one unit id is
+        // resolved, so ticking this also makes Rewarded resolve 'Rewarded Ad Units
+        // (waterfall)' regardless of 'Use Rewarded Waterfall' (see PreloadsAllUnits). Off by
+        // default, and while it is off every rewarded load and show goes through slot 0
+        // exactly as it always did - see LoadRewardedAd and ShowRewardedAd.
+        [SerializeField] private bool preloadAllRewardedUnits = false;
+
+        // How long one preloaded rewarded ad stays showable before it is dropped and
+        // reloaded. The watchdog below watches this on a slow tick, so an unused unit
+        // refreshes itself hourly without a player ever tapping "watch ad" - a warmed ad
+        // that has been sitting in memory for an hour is exactly the kind of ad the SDK
+        // would rather not show. Ignored entirely while preloadAllRewardedUnits is off:
+        // the single-ad path reloads on demand instead, as it always has.
+        [SerializeField] private float rewardedAdExpirySeconds = 3600f;
+
         [Header("Rewarded Ad Units (waterfall)")]
         // Ordered top-to-bottom: the FIRST unit is tried first, and a lower one is only
         // requested when the one above it fails to load. Putting the best-paying unit at
@@ -134,6 +166,27 @@ namespace EasyAdMob
         // exactly the same behaviour.
         [SerializeField] private bool useRewardedWaterfall = false;
         [SerializeField] private string[] rewardedAdUnitIds = { RewardedWaterfallDefaultUnitId };
+
+        [Header("Retry & Expiry")]
+        // Ceiling of the exponential retry ladder every format climbs when a load keeps
+        // failing. The fixed steps are 2s, 5s, 15s and 60s; from there on every further
+        // step is the previous one doubled, clamped to this value - with the 900s default
+        // that is 2s, 5s, 15s, 60s, 120s, 240s, 480s, 900s, 900s... See BackoffDelayForStep.
+        // It is per-format rather than per-slot on purpose: two dead units retry on their
+        // own ladders (their step counters are per slot), but they share one ceiling, so
+        // a session with a broken network backs off at the same maximum rate everywhere.
+        [SerializeField] private float rewardedRetryMaxBackoffSeconds = 900f;
+
+        // How many CONSECUTIVE load failures one ad slot may suffer before it stops
+        // retrying for the rest of this process launch. 0 (the default) never gives up:
+        // the ladder just climbs to rewardedRetryMaxBackoffSeconds and stays there. Set
+        // it to e.g. 20 and a unit that cannot fill goes dark for the session instead of
+        // asking the network forever, which is what Google's "limit your retries" guidance
+        // is after at the extreme end - the give-up is logged once, at warning, naming the
+        // unit it gave up on. Applies to all four formats, not just rewarded: it is the
+        // same safety valve for a banner that can never fill. A successful load resets the
+        // count, so only an unbroken run of failures can reach it.
+        [SerializeField] private int rewardedGiveUpAfterFailures = 0;
 
         [Header("Rewarded Interstitial Settings")]
         [SerializeField] private string rewardedInterstitialAdUnitId = "ca-app-pub-3940256099942544/5354046379"; // Default Test ID
@@ -323,11 +376,24 @@ namespace EasyAdMob
         private const string PendingRewardRewardedValue = "Rewarded";
         private const string PendingRewardRewardedInterstitialValue = "RewardedInterstitial";
 
-        // Exponential backoff used when a load fails: 2s -> 5s -> 15s -> 60s, then held
-        // at 60s for as long as the device keeps failing. Rewound to the first step by
-        // every explicit load (startup, the post-show reload, or a manual Load...Ad
-        // call) so a fresh request always starts with a 2s retry rather than inheriting
-        // whatever the last outage left behind.
+        // The first four rungs of the exponential backoff used when a load fails:
+        // 2s -> 5s -> 15s -> 60s. They are a table rather than a formula because the
+        // first retry has to come back quickly (a hiccup, not an outage) while the later
+        // ones have to spread out. Past the last rung the ladder no longer holds: every
+        // further step is the previous delay DOUBLED, clamped to
+        // rewardedRetryMaxBackoffSeconds - so with the 900s default a device that is
+        // simply offline backs off at 2, 5, 15, 60, 120, 240, 480, 900, 900... instead
+        // of hammering the network once a minute forever. See BackoffDelayForStep.
+        //
+        // Rewound to the first step by every explicit load (startup, the post-show
+        // reload, or a manual Load...Ad call) so a fresh request always starts with a 2s
+        // retry rather than inheriting whatever the last outage left behind.
+        //
+        // This backoff exists because Google's guidance says loading a new ad inside a
+        // failed-load callback is strongly discouraged and that retries must be limited:
+        // the ladder and the "one pending retry per format+slot" rule in ScheduleRetry
+        // are what "limited" means here. Do NOT remove them - and do not "fix" the 60s cap
+        // by deleting it, because a retry that is worth scheduling twice has to climb.
         private static readonly float[] RetryBackoffSteps = { 2f, 5f, 15f, 60f };
 
         // Internal identifier for the four formats. Deliberately private: the public
@@ -342,21 +408,113 @@ namespace EasyAdMob
         // implementations at the bottom of the file. Never null after Awake.
         private AdPlatform platform;
 
-        // One retry timer per format, plus the backoff step that format is currently
-        // on. Because each entry is a single coroutine and ScheduleRetry bails out when
-        // one is already pending, a format can never end up with two in-flight retries,
-        // however often it fails.
-        private readonly Coroutine[] pendingRetryCoroutines = new Coroutine[AdFormatCount];
-        private readonly int[] retryBackoffStep = new int[AdFormatCount];
+        // ===================== PER-FORMAT, PER-SLOT STATE =====================
+        // Everything below is indexed [format][slot]. A slot is ONE ad object of ONE
+        // format: slot 0 for banner, interstitial and rewarded interstitial, which each
+        // only ever hold a single ad, and one slot per ad unit for rewarded while
+        // preloadAllRewardedUnits is on. The old flat [format] arrays would have let one
+        // preloaded unit's retry timer, generation or failure count be mistaken for
+        // another's - a dead unit's failure would then retry (or reload) its healthy
+        // neighbour - so every one of them gained a second index.
+        //
+        // There is deliberately no [format, slot] rectangle: the slots are grown on
+        // demand by EnsureSlots, because a chain may hold as many units as its owner
+        // configured and the three single-ad formats would otherwise pay for an array
+        // sized by the longest rewarded chain in the project.
 
-        // One waterfall position per format: the index, inside that format's unit chain
-        // (see UnitsFor), of the unit currently being requested. It is advanced by a
-        // failed load (falling through to the next unit down the chain, with no backoff
+        // Slots every format starts with. The three single-ad formats only ever touch
+        // slot 0, and rewarded needs as many as its chain holds units; four covers a
+        // default chain plus a couple of extra units before the first grow.
+        private const int InitialSlotCapacity = 4;
+
+        // Sentinel meaning "this slot has never loaded anything", so the expiry check can
+        // tell a never-loaded slot from one that filled at the very first tick of the
+        // clock (realtimeSinceStartup is 0 then, and 0 is a real timestamp).
+        private const float NeverLoadedSentinel = -1f;
+
+        private static T[][] CreatePerFormatSlots<T>()
+        {
+            T[][] slots = new T[AdFormatCount][];
+            for (int i = 0; i < AdFormatCount; i++)
+            {
+                slots[i] = new T[InitialSlotCapacity];
+            }
+
+            return slots;
+        }
+
+        private static float[][] CreatePerFormatSlotTimes()
+        {
+            float[][] slots = new float[AdFormatCount][];
+            for (int i = 0; i < AdFormatCount; i++)
+            {
+                slots[i] = new float[InitialSlotCapacity];
+                for (int slot = 0; slot < slots[i].Length; slot++)
+                {
+                    slots[i][slot] = NeverLoadedSentinel;
+                }
+            }
+
+            return slots;
+        }
+
+        private static T[] GrowSlots<T>(T[] slots, int capacity)
+        {
+            T[] grown = new T[capacity];
+            Array.Copy(slots, grown, slots.Length);
+            return grown;
+        }
+
+        // Makes every per-slot array long enough for this slot, growing them all together
+        // (to at least double) so a later read can never walk off the end of one array
+        // while another happened to be long enough. Cheap no-op after the first grow, and
+        // called at the entry point of every method that touches slot state.
+        private void EnsureSlots(AdFormat format, int slot)
+        {
+            int index = (int)format;
+            if (slot < waterfallIndex[index].Length)
+            {
+                return;
+            }
+
+            int capacity = Mathf.Max(slot + 1, waterfallIndex[index].Length * 2);
+            waterfallIndex[index] = GrowSlots(waterfallIndex[index], capacity);
+            loadGeneration[index] = GrowSlots(loadGeneration[index], capacity);
+            retryBackoffStep[index] = GrowSlots(retryBackoffStep[index], capacity);
+            consecutiveFailures[index] = GrowSlots(consecutiveFailures[index], capacity);
+            slotLoadInFlight[index] = GrowSlots(slotLoadInFlight[index], capacity);
+            slotGaveUp[index] = GrowSlots(slotGaveUp[index], capacity);
+            pendingRetryCoroutines[index] = GrowSlots(pendingRetryCoroutines[index], capacity);
+
+            float[] loadedAt = GrowSlots(slotLoadedAt[index], capacity);
+            for (int existing = slotLoadedAt[index].Length; existing < loadedAt.Length; existing++)
+            {
+                loadedAt[existing] = NeverLoadedSentinel;
+            }
+
+            slotLoadedAt[index] = loadedAt;
+        }
+
+        // One retry timer per format+slot, plus the backoff step that slot is currently
+        // on. Because each entry is a single coroutine and ScheduleRetry bails out when
+        // one is already pending, a slot can never end up with two in-flight retries,
+        // however often it fails - which is what keeps a dead unit from storming the
+        // network while the units next to it load normally.
+        private readonly Coroutine[][] pendingRetryCoroutines = CreatePerFormatSlots<Coroutine>();
+        private readonly int[][] retryBackoffStep = CreatePerFormatSlots<int>();
+
+        // One waterfall position per format+slot: the index, inside that format's unit
+        // chain (see UnitsFor), of the unit currently being requested. It is advanced by
+        // a failed load (falling through to the next unit down the chain, with no backoff
         // delay) and set by every explicit request - normally to 0, so the best-paying unit
         // gets the first shot, but to the last unit that filled when the format remembers
         // one (see lastFilledUnitIndex). Kept as a plain array rather than on the platform
         // because it is control flow, not SDK state.
-        private readonly int[] waterfallIndex = new int[AdFormatCount];
+        //
+        // While preloadAllRewardedUnits is on it is pinned to the slot itself instead
+        // (slot i is always unit i), because the chain walk is how a SINGLE load tries
+        // several units - and with one ad per unit every slot already owns its own.
+        private readonly int[][] waterfallIndex = CreatePerFormatSlots<int>();
 
         // Which unit of each format's chain actually filled most recently, indexed the
         // same way as waterfallIndex, or -1 when that format has no remembered fill.
@@ -373,23 +531,101 @@ namespace EasyAdMob
         // that merely gets worse priced does not, until then.
         private readonly int[] lastFilledUnitIndex = new int[AdFormatCount] { -1, -1, -1, -1 };
 
-        // Which in-flight load attempt this format is on, bumped by IssueLoad on every
+        // Which in-flight load attempt this format+slot is on, bumped by IssueLoad on every
         // request it issues and carried down to the platform and back on the load
-        // callbacks. Loads are asynchronous and a format can have more than one in flight
+        // callbacks. Loads are asynchronous and a slot can have more than one in flight
         // (a second load kicked off while the first is still pending), so without this the
         // SDK would deliver whichever callback lands LAST, not whichever request is
         // NEWEST - an old ad could overwrite a newer one, and one stale failure could
         // advance the waterfall for a request that was already superseded. A callback
         // whose generation is no longer current is dropped by the HandleAd...
         // methods below. Zero is never a valid generation, so it is also the value a
-        // format that has never issued a load carries.
-        private readonly int[] loadGeneration = new int[AdFormatCount];
+        // slot that has never issued a load carries. The counter is per SLOT rather than
+        // per format, so superseding one slot's request never invalidates another's.
+        private readonly int[][] loadGeneration = CreatePerFormatSlots<int>();
+
+        // Consecutive load failures for one format+slot, reset by every successful load.
+        // Per slot because it drives rewardedGiveUpAfterFailures, which has to be able to
+        // give up on ONE dead unit without taking its neighbours down with it.
+        private readonly int[][] consecutiveFailures = CreatePerFormatSlots<int>();
+
+        // Whether one slot has given up for the rest of this process launch, i.e. it hit
+        // rewardedGiveUpAfterFailures and will not be asked for again. Logged once, at the
+        // moment it gives up.
+        private readonly bool[][] slotGaveUp = CreatePerFormatSlots<bool>();
+
+        // Whether a load is currently in flight for one format+slot. It exists so a
+        // preload sweep can leave a unit alone when the SDK already has a request out for
+        // it, and so the expiry watchdog does not reload a slot that is mid-flight.
+        // Cleared by whichever load callback answers the request, so it tracks the request
+        // rather than the ad.
+        private readonly bool[][] slotLoadInFlight = CreatePerFormatSlots<bool>();
+
+        // When the ad in this format+slot last loaded, as an unscaled timestamp (see
+        // Time.realtimeSinceStartup). Only the rewarded preloader reads it, but it is kept
+        // in the same per-slot shape as everything else so an expiry for one unit can
+        // never be read off another's clock.
+        private readonly float[][] slotLoadedAt = CreatePerFormatSlotTimes();
+
+        // The delay for one rung of the retry ladder. The first four rungs are the fixed
+        // table above; from there on each rung is the previous delay doubled and clamped
+        // to the configured ceiling, which is how the ladder keeps climbing instead of
+        // parking forever on 60s. The loop bails as soon as it reaches the ceiling, so a
+        // slot that has been failing all afternoon costs the same as one that failed
+        // twice.
+        private float BackoffDelayForStep(int step)
+        {
+            if (step < RetryBackoffSteps.Length)
+            {
+                return RetryBackoffSteps[step];
+            }
+
+            float delay = RetryBackoffSteps[RetryBackoffSteps.Length - 1];
+            for (int rung = RetryBackoffSteps.Length; rung <= step; rung++)
+            {
+                if (delay >= MaxRetryBackoffSeconds)
+                {
+                    return delay;
+                }
+
+                delay = Mathf.Min(delay * 2f, MaxRetryBackoffSeconds);
+            }
+
+            return delay;
+        }
+
+        // The ceiling every ladder eventually rests at. Floored at the first rung so a
+        // configured 0 (or a negative typo) can never turn a backoff into a request storm.
+        private float MaxRetryBackoffSeconds => Mathf.Max(rewardedRetryMaxBackoffSeconds, RetryBackoffSteps[0]);
+
+        // The highest rung index the step counter is allowed to reach. The ladder is
+        // arithmetic, so nothing forces a cap; capping it anyway keeps a very long
+        // session's step counter from growing without bound. Every rung at or above this
+        // is already sitting on the ceiling for any sane ceiling.
+        private int MaxBackoffStepIndex => RetryBackoffSteps.Length + 24;
+
+        // 0 means never give up, and a negative value is a typo rather than an instruction,
+        // so both are read as "no limit".
+        private int GiveUpAfterFailures => Mathf.Max(rewardedGiveUpAfterFailures, 0);
+
+        // Whether this format resolves its whole chain, one unit per slot, instead of a
+        // single unit. Only rewarded can: the other three formats have no per-slot
+        // behaviour anywhere in the file, so their chain is only ever walked by the
+        // waterfall - adding preloading to them would be a new feature, not this one.
+        private bool PreloadsAllUnits(AdFormat format)
+        {
+            return format == AdFormat.Rewarded && preloadAllRewardedUnits;
+        }
 
         // The fullscreen ad that is currently on screen, if any. Only one can exist at
         // a time (Show consumes the ad object), so a single slot is enough to remember
         // which callbacks this attempt owes the caller - which keeps the reward/close
         // bookkeeping in one place instead of per format.
         private FullscreenShowRequest activeShow;
+
+        // The expiry watchdog for preloaded rewarded ads, or null when it is not running.
+        // Stopped in OnDestroy alongside everything else this component owns.
+        private Coroutine preloadWatchdog;
 
         private void Awake()
         {
@@ -495,12 +731,13 @@ namespace EasyAdMob
 
         public void LoadBannerAd()
         {
-            RequestLoad(AdFormat.Banner);
+            // Slot 0: the banner only ever holds one ad.
+            RequestLoad(AdFormat.Banner, 0);
         }
 
         public bool IsBannerAdReady()
         {
-            return platform.IsLoaded(AdFormat.Banner);
+            return platform.IsLoaded(AdFormat.Banner, 0);
         }
 
         // Banner loading is asynchronous (BannerView.LoadAd fires OnBannerAdLoaded/
@@ -546,7 +783,8 @@ namespace EasyAdMob
         {
             // Destroying also drops any in-flight load for this format, so a destroyed
             // banner can never be resurrected by a callback that was still running.
-            CancelPendingRetry(AdFormat.Banner);
+            // Banner only ever uses slot 0, which is why this is the only slot cancelled.
+            CancelPendingRetry(AdFormat.Banner, 0);
             platform.DestroyBanner();
         }
 
@@ -554,12 +792,63 @@ namespace EasyAdMob
 
         public void LoadRewardedAd()
         {
-            RequestLoad(AdFormat.Rewarded);
+            if (!preloadAllRewardedUnits)
+            {
+                // Exactly today's behaviour: one rewarded ad, resolved through slot 0,
+                // whether that ad comes from rewardedAdUnitId or from a walk of the
+                // chain. Nothing else about this path changes.
+                RequestLoad(AdFormat.Rewarded, 0);
+                return;
+            }
+
+            // Every unit of the chain gets its own slot. A slot that already has
+            // something - a loaded ad, a load in flight, or a retry already scheduled - is
+            // deliberately skipped: re-requesting it would only bump its generation,
+            // supersede the request the SDK is still answering, and throw away a unit the
+            // SDK had already filled.
+            StartPreloadWatchdog();
+
+            string[] units = UnitsFor(AdFormat.Rewarded);
+            if (units.Length == 0)
+            {
+                // Nothing to preload. Still routed through the single-slot path so the
+                // familiar "no ad unit id configured" error is logged instead of this call
+                // silently doing nothing at all.
+                RequestLoad(AdFormat.Rewarded, 0);
+                return;
+            }
+
+            int index = (int)AdFormat.Rewarded;
+            for (int slot = 0; slot < units.Length; slot++)
+            {
+                EnsureSlots(AdFormat.Rewarded, slot);
+
+                if (slotGaveUp[index][slot])
+                {
+                    continue;
+                }
+
+                if (slotLoadInFlight[index][slot] || pendingRetryCoroutines[index][slot] != null)
+                {
+                    continue;
+                }
+
+                if (platform.IsLoaded(AdFormat.Rewarded, slot) && !IsSlotExpired(AdFormat.Rewarded, slot))
+                {
+                    continue;
+                }
+
+                RequestLoad(AdFormat.Rewarded, slot);
+            }
         }
 
         public bool IsRewardedAdReady()
         {
-            return platform.CanShow(AdFormat.Rewarded);
+            // With every unit preloaded, "ready" means ANY slot can be shown right now -
+            // the caller should not have to care which unit filled.
+            return preloadAllRewardedUnits
+                ? FirstReadyRewardedSlot() >= 0
+                : platform.CanShow(AdFormat.Rewarded, 0);
         }
 
         // NOTE: onRewardSuccess is now invoked from OnAdFullScreenContentClosed,
@@ -582,9 +871,27 @@ namespace EasyAdMob
         // other three it has nothing to gate on here.
         public void ShowRewardedAd(Action onRewardSuccess, Action onAdUnavailable = null)
         {
-            if (platform.CanShow(AdFormat.Rewarded))
+            if (preloadAllRewardedUnits)
             {
-                ShowFullscreen(AdFormat.Rewarded, onRewardSuccess, onAdUnavailable);
+                // First slot IN CHAIN ORDER that is loaded and not expired - so the
+                // best-paying unit gets the impression whenever it has fill, and a slower
+                // unit underneath only ever gets shown when the ones above it cannot.
+                int slot = FirstReadyRewardedSlot();
+                if (slot >= 0)
+                {
+                    ShowFullscreen(AdFormat.Rewarded, slot, onRewardSuccess, onAdUnavailable);
+                    return;
+                }
+
+                Debug.LogWarning("[AdManager] ShowRewardedAd called but no preloaded rewarded unit was ready. Reloading every empty unit for next time.");
+                onAdUnavailable?.Invoke();
+                LoadRewardedAd();
+                return;
+            }
+
+            if (platform.CanShow(AdFormat.Rewarded, 0))
+            {
+                ShowFullscreen(AdFormat.Rewarded, 0, onRewardSuccess, onAdUnavailable);
             }
             else
             {
@@ -594,16 +901,119 @@ namespace EasyAdMob
             }
         }
 
+        // The first slot, in chain order, holding an ad that can be shown right now and
+        // has not expired, or -1 when none can. Only meaningful while
+        // preloadAllRewardedUnits is on: the single-ad path only ever has slot 0, which is
+        // why it asks the platform directly instead.
+        private int FirstReadyRewardedSlot()
+        {
+            string[] units = UnitsFor(AdFormat.Rewarded);
+            int index = (int)AdFormat.Rewarded;
+
+            for (int slot = 0; slot < units.Length; slot++)
+            {
+                EnsureSlots(AdFormat.Rewarded, slot);
+
+                if (slotGaveUp[index][slot])
+                {
+                    continue;
+                }
+
+                if (!platform.CanShow(AdFormat.Rewarded, slot))
+                {
+                    continue;
+                }
+
+                if (IsSlotExpired(AdFormat.Rewarded, slot))
+                {
+                    continue;
+                }
+
+                return slot;
+            }
+
+            return -1;
+        }
+
+        // Whether one slot's ad has outlived rewardedAdExpirySeconds. False for a slot
+        // that has never loaded (there is nothing to expire) and false for every format
+        // other than a preloading rewarded, which never calls this.
+        private bool IsSlotExpired(AdFormat format, int slot)
+        {
+            float loadedAt = slotLoadedAt[(int)format][slot];
+            if (loadedAt < 0f)
+            {
+                return false;
+            }
+
+            return Time.realtimeSinceStartup - loadedAt > rewardedAdExpirySeconds;
+        }
+
+        // The single watchdog for preloaded rewarded ads: one slow tick a second, on
+        // unscaled time so a paused game cannot stretch an hourly refresh. Any slot that
+        // is holding an ad older than rewardedAdExpirySeconds is dropped and reloaded, so
+        // an unused unit keeps itself fresh without a player ever tapping "watch ad".
+        //
+        // It is started only from LoadRewardedAd's preloading branch, and it stops the
+        // moment preloadAllRewardedUnits is switched off at runtime, so the tick costs one
+        // WaitForSecondsRealtime and nothing else while the feature is unused.
+        private IEnumerator WatchPreloadedRewardedUnits()
+        {
+            while (true)
+            {
+                yield return new WaitForSecondsRealtime(1f);
+
+                if (!preloadAllRewardedUnits)
+                {
+                    break;
+                }
+
+                string[] units = UnitsFor(AdFormat.Rewarded);
+                int index = (int)AdFormat.Rewarded;
+
+                for (int slot = 0; slot < units.Length; slot++)
+                {
+                    EnsureSlots(AdFormat.Rewarded, slot);
+
+                    if (slotGaveUp[index][slot]
+                        || slotLoadInFlight[index][slot]
+                        || !platform.IsLoaded(AdFormat.Rewarded, slot)
+                        || !IsSlotExpired(AdFormat.Rewarded, slot))
+                    {
+                        continue;
+                    }
+
+                    Debug.Log($"[AdManager] Preloaded rewarded ad unit '{units[slot]}' (slot {slot}) reached its {rewardedAdExpirySeconds}s expiry - dropping and reloading it.");
+                    platform.DropSlot(AdFormat.Rewarded, slot);
+                    RequestLoad(AdFormat.Rewarded, slot);
+                }
+            }
+
+            preloadWatchdog = null;
+        }
+
+        private void StartPreloadWatchdog()
+        {
+            // Never two of them: one slow tick is the whole design.
+            if (preloadWatchdog != null)
+            {
+                return;
+            }
+
+            preloadWatchdog = StartCoroutine(WatchPreloadedRewardedUnits());
+        }
+
         // ===================== REWARDED INTERSTITIAL ADS =====================
 
         public void LoadRewardedInterstitialAd()
         {
-            RequestLoad(AdFormat.RewardedInterstitial);
+            // Slot 0: rewarded interstitial only ever holds one ad.
+            RequestLoad(AdFormat.RewardedInterstitial, 0);
         }
 
         public bool IsRewardedInterstitialAdReady()
         {
-            return platform.CanShow(AdFormat.RewardedInterstitial);
+            return platform.CanShow(AdFormat.RewardedInterstitial, 0);
         }
 
         // Same fix as ShowRewardedAd: gate onRewardSuccess on OnAdFullScreenContentClosed
@@ -611,9 +1021,9 @@ namespace EasyAdMob
         // ShowRewardedAd - see its comment for why onAdUnavailable exists.
         public void ShowRewardedInterstitialAd(Action onRewardSuccess, Action onAdUnavailable = null)
         {
-            if (platform.CanShow(AdFormat.RewardedInterstitial))
+            if (platform.CanShow(AdFormat.RewardedInterstitial, 0))
             {
-                ShowFullscreen(AdFormat.RewardedInterstitial, onRewardSuccess, onAdUnavailable);
+                ShowFullscreen(AdFormat.RewardedInterstitial, 0, onRewardSuccess, onAdUnavailable);
             }
             else if (!IsFormatEnabled(AdFormat.RewardedInterstitial))
             {
@@ -635,19 +1045,20 @@ namespace EasyAdMob
 
         public void LoadInterstitialAd()
         {
-            RequestLoad(AdFormat.Interstitial);
+            // Slot 0: the interstitial only ever holds one ad.
+            RequestLoad(AdFormat.Interstitial, 0);
         }
 
         public bool IsInterstitialAdReady()
         {
-            return platform.CanShow(AdFormat.Interstitial);
+            return platform.CanShow(AdFormat.Interstitial, 0);
         }
 
         public void ShowInterstitialAd(Action onAdUnavailable = null)
         {
-            if (platform.CanShow(AdFormat.Interstitial))
+            if (platform.CanShow(AdFormat.Interstitial, 0))
             {
-                ShowFullscreen(AdFormat.Interstitial, null, onAdUnavailable);
+                ShowFullscreen(AdFormat.Interstitial, 0, null, onAdUnavailable);
             }
             else if (!IsFormatEnabled(AdFormat.Interstitial))
             {
@@ -687,17 +1098,18 @@ namespace EasyAdMob
 
         // Hands the ad to the platform and parks the caller's callbacks so the reward
         // and close handlers know who to pay and who to notify.
-        private void ShowFullscreen(AdFormat format, Action onRewardSuccess, Action onAdUnavailable)
+        private void ShowFullscreen(AdFormat format, int slot, Action onRewardSuccess, Action onAdUnavailable)
         {
             activeShow = new FullscreenShowRequest
             {
                 Format = format,
+                Slot = slot,
                 OnRewardSuccess = onRewardSuccess,
                 OnAdUnavailable = onAdUnavailable,
                 RewardGranted = false
             };
 
-            platform.ShowFullscreen(format);
+            platform.ShowFullscreen(format, slot);
         }
 
         private void HandleAdOpened(AdFormat format)
@@ -734,6 +1146,11 @@ namespace EasyAdMob
             FullscreenShowRequest request = activeShow;
             activeShow = null;
 
+            // The slot the ad that just closed came from. Always 0 for banner,
+            // interstitial, rewarded interstitial and the single-rewarded path, which is
+            // why carrying it changes nothing for them.
+            int slot = request != null ? request.Slot : 0;
+
             if (request != null && request.RewardGranted)
             {
                 // Settle the caller first, then clear the marker. Clearing any earlier
@@ -746,13 +1163,17 @@ namespace EasyAdMob
                 PlayerPrefs.Save();
             }
 
-            // Whatever the outcome, top the slot back up so the next show is likely to
-            // be ready immediately. This goes through RequestLoad, which rewinds the
-            // waterfall to the unit that last filled (see lastFilledUnitIndex) - i.e. the
-            // reload after an impression resumes on whatever unit can actually be relied
-            // on rather than paying for another walk over the dry ones above it, and a
-            // format that has never filled still starts at the top.
-            RequestLoad(format);
+            // Whatever the outcome, top THAT ONE slot back up so the next show is likely
+            // to be ready immediately - the ad is gone either way, whether the player
+            // watched it to the end or backed out at the first frame. This goes through
+            // RequestLoad, which rewinds the waterfall to the unit that last filled (see
+            // lastFilledUnitIndex) - i.e. the reload after an impression resumes on
+            // whatever unit can actually be relied on rather than paying for another walk
+            // over the dry ones above it, and a format that has never filled still starts
+            // at the top. Off the preloading path (slot 0) that is exactly the old
+            // behaviour; with preloading on it reloads only the unit that was consumed,
+            // never the warm ones sitting beside it.
+            RequestLoad(format, slot);
         }
 
         // If the ad failed to actually open, the closed handler above will never run
@@ -763,39 +1184,80 @@ namespace EasyAdMob
             Debug.LogWarning($"[AdManager] {FormatSuffix(format)} ad failed to show: {message}");
 
             FullscreenShowRequest request = activeShow;
+            int failedSlot = request != null ? request.Slot : 0;
             activeShow = null;
-            request?.OnAdUnavailable?.Invoke();
 
-            RequestLoad(format);
+            if (request == null)
+            {
+                return;
+            }
+
+            // Top the failed slot back up first, whatever happens next. With every unit
+            // preloaded the SDK has left that ad object in an undefined state after the
+            // failed Show, so it is dropped before the slot is re-requested; the other
+            // three formats only ever hold slot 0 and simply re-request it, exactly as
+            // they always did.
+            if (PreloadsAllUnits(format))
+            {
+                platform.DropSlot(format, failedSlot);
+                RequestLoad(format, failedSlot);
+            }
+            else
+            {
+                RequestLoad(format, failedSlot);
+            }
+
+            // With every unit preloaded, one unit refusing to open is not the end of the
+            // player's tap: fall through to the next ready slot for the SAME show request,
+            // keeping the caller's callbacks. Only when nothing else is ready does the
+            // caller hear onAdUnavailable.
+            if (PreloadsAllUnits(format))
+            {
+                int nextSlot = FirstReadyRewardedSlot();
+                if (nextSlot >= 0)
+                {
+                    Debug.Log($"[AdManager] Falling through to another preloaded rewarded unit (slot {nextSlot}) for the same show request.");
+                    ShowFullscreen(format, nextSlot, request.OnRewardSuccess, request.OnAdUnavailable);
+                    return;
+                }
+            }
+
+            request.OnAdUnavailable?.Invoke();
         }
 
         // A load came back filled. generation is the attempt this callback belongs to: any
-        // value other than the one currently in flight for this format is a stale
+        // value other than the one currently in flight for this format+slot is a stale
         // callback from a superseded request, and answering it here would resolve the
         // wrong request.
-        private void HandleAdLoaded(AdFormat format, int generation)
+        private void HandleAdLoaded(AdFormat format, int slot, int generation)
         {
-            if (generation != loadGeneration[(int)format])
+            EnsureSlots(format, slot);
+
+            if (generation != loadGeneration[(int)format][slot])
             {
                 // Deliberately not a warning: with the SDK delivering whichever callback
                 // lands last, a superseded load is a normal occurrence, and a warning for
                 // it would train the reader to ignore warnings.
-                Debug.Log($"[AdManager] Ignored a stale {FormatSuffix(format)} load-success callback (generation {generation}) - this format is now on generation {loadGeneration[(int)format]}.");
+                Debug.Log($"[AdManager] Ignored a stale {FormatSuffix(format)} load-success callback (generation {generation}, slot {slot}) - that slot is now on generation {loadGeneration[(int)format][slot]}.");
                 return;
             }
 
-            // A filled slot means any pending retry is pointless - cancel it, so a
-            // format can never hold a live ad and a retry timer at the same time. The
-            // backoff also rewinds here, so the next failure starts from 2s rather than
-            // inheriting whatever step an earlier outage reached.
-            CancelPendingRetry(format);
-            retryBackoffStep[(int)format] = 0;
+            // A filled slot means any pending retry is pointless - cancel it, so a slot can
+            // never hold a live ad and a retry timer at the same time. The backoff and the
+            // failure count also rewind here, so the next failure starts from 2s rather
+            // than inheriting whatever step an earlier outage reached, and a slot that
+            // fails again has to fail its own quota of times before it can give up.
+            CancelPendingRetry(format, slot);
+            retryBackoffStep[(int)format][slot] = 0;
+            consecutiveFailures[(int)format][slot] = 0;
+            slotLoadInFlight[(int)format][slot] = false;
+            slotLoadedAt[(int)format][slot] = Time.realtimeSinceStartup;
 
             // Remember which unit filled, so the next explicit request can resume from it
             // instead of re-walking the whole chain (see lastFilledUnitIndex). Read
             // straight off waterfallIndex, which IssueLoad already clamped into range for
             // the very request this callback belongs to.
-            lastFilledUnitIndex[(int)format] = waterfallIndex[(int)format];
+            lastFilledUnitIndex[(int)format] = waterfallIndex[(int)format][slot];
 
             if (format == AdFormat.Banner)
             {
@@ -819,26 +1281,30 @@ namespace EasyAdMob
             }
         }
 
-        private void HandleAdLoadFailed(AdFormat format, int generation, string message)
+        private void HandleAdLoadFailed(AdFormat format, int slot, int generation, string message)
         {
+            EnsureSlots(format, slot);
+
             // Same guard as HandleAdLoaded: a failure from a superseded request describes
             // an attempt nobody is waiting on any more, and acting on it would fall
             // through (or exhaust) the chain for a request that was already replaced.
-            if (generation != loadGeneration[(int)format])
+            if (generation != loadGeneration[(int)format][slot])
             {
-                Debug.Log($"[AdManager] Ignored a stale {FormatSuffix(format)} load-failure callback (generation {generation}) - this format is now on generation {loadGeneration[(int)format]}.");
+                Debug.Log($"[AdManager] Ignored a stale {FormatSuffix(format)} load-failure callback (generation {generation}, slot {slot}) - that slot is now on generation {loadGeneration[(int)format][slot]}.");
                 return;
             }
 
-            // One warning per failure, carrying the SDK's own message and the unit it
-            // came from - with a waterfall in play "which unit" is now the difference
-            // between "nothing is filling at all" and "this one unit had no fill, try the
-            // next". The retries that follow are logged with Debug.Log instead: a warning
-            // every time a backoff-fired load failed would spam the console every 60s for
-            // as long as the device stays offline.
-            Debug.LogWarning($"[AdManager] {FormatSuffix(format)} ad failed to load (unit '{CurrentUnitId(format)}'): {message}");
+            slotLoadInFlight[(int)format][slot] = false;
+            consecutiveFailures[(int)format][slot]++;
 
-            string[] units = UnitsFor(format);
+            // One warning per failure, carrying the SDK's own message, the unit it
+            // came from and the slot it belongs to - with a waterfall in play "which unit"
+            // is now the difference between "nothing is filling at all" and "this one unit
+            // had no fill, try the next", and with preloading on it is the difference
+            // between "one dead unit" and "every unit". The retries that follow are logged
+            // with Debug.Log instead: a warning every time a backoff-fired load failed
+            // would spam the console every 60s for as long as the device stays offline.
+            Debug.LogWarning($"[AdManager] {FormatSuffix(format)} ad failed to load (unit '{CurrentUnitId(format, slot)}', slot {slot}): {message}");
 
             // The waterfall itself: a failed unit only burns itself. Try the next one
             // down the chain immediately, with no backoff delay - the backoff means
@@ -846,18 +1312,27 @@ namespace EasyAdMob
             // making the player wait 2s to find out whether the unit below would have
             // filled buys nothing.
             //
+            // With preloading on this is skipped entirely: slot i IS unit i, so "the next
+            // unit" is another slot's ad, already being requested on its own. Walking the
+            // chain here would make two slots ask for the same unit and would couple a
+            // dead unit's retries to the healthy ones beside it.
+            //
             // This is deliberately checked before IsFormatEnabled: falling through is
             // the completion of the one load the caller asked for, not an automatic
             // retry, so a format whose toggle is off still walks the chain of a load it
             // was explicitly asked to issue. Only the backoff below is the automatic
             // repeat that the toggle gates.
-            int nextUnit = waterfallIndex[(int)format] + 1;
-            if (nextUnit < units.Length)
+            if (!PreloadsAllUnits(format))
             {
-                waterfallIndex[(int)format] = nextUnit;
-                Debug.Log($"[AdManager] {FormatSuffix(format)} waterfall: falling through to unit {nextUnit + 1} of {units.Length} ({units[nextUnit]}).");
-                IssueLoad(format);
-                return;
+                string[] units = UnitsFor(format);
+                int nextUnit = waterfallIndex[(int)format][slot] + 1;
+                if (nextUnit < units.Length)
+                {
+                    waterfallIndex[(int)format][slot] = nextUnit;
+                    Debug.Log($"[AdManager] {FormatSuffix(format)} waterfall: falling through to unit {nextUnit + 1} of {units.Length} ({units[nextUnit]}).");
+                    IssueLoad(format, slot);
+                    return;
+                }
             }
 
             // Every unit had its turn and none of them filled, so whatever unit filled
@@ -875,13 +1350,36 @@ namespace EasyAdMob
                 return;
             }
 
-            // Chain exhausted: every unit had its turn and none of them filled. Rewind
-            // before the retry, so the backoff retries the whole cycle from the top
-            // instead of parking the format on the last (catch-all) unit forever. Only
-            // now does the existing exponential backoff apply - to a full cycle, not to
-            // one unit.
-            waterfallIndex[(int)format] = 0;
-            ScheduleRetry(format);
+            // Give up for the rest of this process launch when this one slot has burned
+            // through its quota of consecutive failures. Logged once per slot, at warning,
+            // naming the unit it gave up on: a slot that has gone dark has to be visible
+            // in the log, but not once a minute for the next hour. A slot that never
+            // reaches the quota (the default 0 means there is no quota) simply keeps
+            // climbing the ladder below.
+            if (GiveUpAfterFailures > 0 && consecutiveFailures[(int)format][slot] >= GiveUpAfterFailures)
+            {
+                if (!slotGaveUp[(int)format][slot])
+                {
+                    slotGaveUp[(int)format][slot] = true;
+                    Debug.LogWarning(
+                        $"[AdManager] {FormatSuffix(format)} ad unit '{CurrentUnitId(format, slot)}' (slot {slot}) failed {consecutiveFailures[(int)format][slot]} times in a row and 'Retry & Expiry > Rewarded Give Up After Failures' is set to {GiveUpAfterFailures} - this unit will not be retried again this session."
+                    );
+                }
+
+                return;
+            }
+
+            if (!PreloadsAllUnits(format))
+            {
+                // Chain exhausted: every unit had its turn and none of them filled. Rewind
+                // before the retry, so the backoff retries the whole cycle from the top
+                // instead of parking the format on the last (catch-all) unit forever. Only
+                // now does the existing exponential backoff apply - to a full cycle, not to
+                // one unit.
+                waterfallIndex[(int)format][slot] = 0;
+            }
+
+            ScheduleRetry(format, slot);
         }
 
         // The single place that asks the platform for an ad. Every explicit path funnels
@@ -891,21 +1389,34 @@ namespace EasyAdMob
         // (waterfallIndex 0) but resumes from the unit that last filled whenever the
         // format already knows of one - see lastFilledUnitIndex for why, and for the
         // trade-off that buys.
-        private void RequestLoad(AdFormat format)
+        private void RequestLoad(AdFormat format, int slot)
         {
-            CancelPendingRetry(format);
-            retryBackoffStep[(int)format] = 0;
+            EnsureSlots(format, slot);
+            CancelPendingRetry(format, slot);
+            retryBackoffStep[(int)format][slot] = 0;
 
-            int remembered = lastFilledUnitIndex[(int)format];
-            if (remembered < 0 || remembered >= UnitsFor(format).Length)
+            if (PreloadsAllUnits(format))
             {
-                // No remembered fill for this format yet, or the chain it remembered has
-                // shrunk underneath it - start over at the top in both cases.
-                remembered = 0;
+                // One slot IS one unit of the chain, pinned for the life of the session.
+                // The remembered-fill bookkeeping below is how a single walked load resumes
+                // on the unit that keeps filling; applying it here instead would let a
+                // reload of slot 3 ask for unit 0 and quietly fill the wrong slot.
+                waterfallIndex[(int)format][slot] = Mathf.Clamp(slot, 0, Mathf.Max(UnitsFor(format).Length - 1, 0));
+            }
+            else
+            {
+                int remembered = lastFilledUnitIndex[(int)format];
+                if (remembered < 0 || remembered >= UnitsFor(format).Length)
+                {
+                    // No remembered fill for this format yet, or the chain it remembered has
+                    // shrunk underneath it - start over at the top in both cases.
+                    remembered = 0;
+                }
+
+                waterfallIndex[(int)format][slot] = remembered;
             }
 
-            waterfallIndex[(int)format] = remembered;
-            IssueLoad(format);
+            IssueLoad(format, slot);
         }
 
         // The backoff-driven retry must NOT go through RequestLoad: that rewinds the
@@ -914,18 +1425,22 @@ namespace EasyAdMob
         // the ladder, so it issues the load directly and leaves the step where
         // ScheduleRetry put it. It likewise must not rewind the waterfall: the
         // chain-exhausted path already reset the index, so this retries the whole cycle
-        // from the top instead of restarting it a second time.
-        private void RetryLoad(AdFormat format)
+        // from the top instead of restarting it a second time. Nothing here may touch it
+        // (this is exactly what commit 5dc854d was about) - the ladder only climbs if a
+        // retry issues the load itself.
+        private void RetryLoad(AdFormat format, int slot)
         {
-            IssueLoad(format);
+            IssueLoad(format, slot);
         }
 
         // Asks the platform for the ad unit this format's waterfall currently points at,
         // passing the id along with the request (the platform never owns unit ids). A
         // chain with nothing valid in it is reported and the load is skipped - neither a
         // silent no-op nor a null id handed to the SDK.
-        private void IssueLoad(AdFormat format)
+        private void IssueLoad(AdFormat format, int slot)
         {
+            EnsureSlots(format, slot);
+
             string[] units = UnitsFor(format);
 
             if (units.Length == 0)
@@ -938,18 +1453,31 @@ namespace EasyAdMob
                 return;
             }
 
-            // Defensive clamp: an index left over from a longer chain (a unit deleted in
-            // the Inspector while a load was in flight) must never walk off either end.
-            int index = Mathf.Clamp(waterfallIndex[(int)format], 0, units.Length - 1);
-            waterfallIndex[(int)format] = index;
+            int index;
+            if (PreloadsAllUnits(format))
+            {
+                // Pinned: slot i asks for unit i, always, so one slot can never end up
+                // holding another slot's unit.
+                index = Mathf.Clamp(slot, 0, units.Length - 1);
+            }
+            else
+            {
+                // Defensive clamp: an index left over from a longer chain (a unit deleted in
+                // the Inspector while a load was in flight) must never walk off either end.
+                index = Mathf.Clamp(waterfallIndex[(int)format][slot], 0, units.Length - 1);
+            }
+
+            waterfallIndex[(int)format][slot] = index;
 
             // Bump the generation BEFORE handing the request over, so the value the
             // platform echoes back on its callbacks is the one this request owns and every
-            // earlier in-flight load is immediately superseded. Never bumped when the load
-            // is skipped above: there is no request whose callbacks need superseding then.
-            loadGeneration[(int)format]++;
+            // earlier in-flight load for THIS SLOT is immediately superseded. Never bumped
+            // when the load is skipped above: there is no request whose callbacks need
+            // superseding then.
+            loadGeneration[(int)format][slot]++;
+            slotLoadInFlight[(int)format][slot] = true;
 
-            platform.RequestLoad(format, units[index], loadGeneration[(int)format]);
+            platform.RequestLoad(format, slot, units[index], loadGeneration[(int)format][slot]);
         }
 
         // The ordered unit chain a format resolves to for a load. Every format is
@@ -961,9 +1489,16 @@ namespace EasyAdMob
         // code path, so a single-unit format is one toggle away from a real waterfall.
         // Never returns null; an all-empty chain yields new string[0], which IssueLoad
         // reports and skips.
+        //
+        // Rewarded is the one format with a third configuration: with
+        // preloadAllRewardedUnits on it resolves the chain whatever its waterfall toggle
+        // says, because preloading several ads is only meaningful against a chain - a
+        // single unit id gives one slot, and one slot is just the old behaviour.
         private string[] UnitsFor(AdFormat format)
         {
-            return UseWaterfall(format)
+            bool useChain = UseWaterfall(format) || PreloadsAllUnits(format);
+
+            return useChain
                 ? NormalizeUnitChain(ChainFor(format))
                 : SingleUnit(SingularUnitId(format));
         }
@@ -1010,7 +1545,7 @@ namespace EasyAdMob
 
         // The unit id a format's waterfall is currently pointed at, for logging. Never
         // throws on an empty chain.
-        private string CurrentUnitId(AdFormat format)
+        private string CurrentUnitId(AdFormat format, int slot)
         {
             string[] units = UnitsFor(format);
             if (units.Length == 0)
@@ -1018,42 +1553,53 @@ namespace EasyAdMob
                 return "<none configured>";
             }
 
-            return units[Mathf.Clamp(waterfallIndex[(int)format], 0, units.Length - 1)];
+            int index = PreloadsAllUnits(format)
+                ? Mathf.Clamp(slot, 0, units.Length - 1)
+                : Mathf.Clamp(waterfallIndex[(int)format][slot], 0, units.Length - 1);
+
+            return units[index];
         }
 
-        private void CancelPendingRetry(AdFormat format)
+        private void CancelPendingRetry(AdFormat format, int slot)
         {
+            EnsureSlots(format, slot);
+
             int index = (int)format;
-            Coroutine routine = pendingRetryCoroutines[index];
+            Coroutine routine = pendingRetryCoroutines[index][slot];
             if (routine == null)
             {
                 return;
             }
 
             StopCoroutine(routine);
-            pendingRetryCoroutines[index] = null;
+            pendingRetryCoroutines[index][slot] = null;
         }
 
-        private void ScheduleRetry(AdFormat format)
+        private void ScheduleRetry(AdFormat format, int slot)
         {
+            EnsureSlots(format, slot);
+
             int index = (int)format;
 
-            // Never more than one pending retry per format, whatever the failure rate.
-            if (pendingRetryCoroutines[index] != null)
+            // Never more than one pending retry per format+slot, whatever the failure
+            // rate. Combined with the backoff ladder this is what "limited retries" means
+            // for Google's guidance: a slot that keeps failing asks at a slower and slower
+            // rate, never twice at once, and never in a tight loop.
+            if (pendingRetryCoroutines[index][slot] != null)
             {
                 return;
             }
 
-            float delay = RetryBackoffSteps[Mathf.Min(retryBackoffStep[index], RetryBackoffSteps.Length - 1)];
+            float delay = BackoffDelayForStep(retryBackoffStep[index][slot]);
 
             // Advance (and clamp) the step before sleeping, so the step described is the
             // one that will be used after this sleep ends.
-            retryBackoffStep[index] = Mathf.Min(retryBackoffStep[index] + 1, RetryBackoffSteps.Length);
+            retryBackoffStep[index][slot] = Mathf.Min(retryBackoffStep[index][slot] + 1, MaxBackoffStepIndex);
 
-            pendingRetryCoroutines[index] = StartCoroutine(RetryAfterBackoff(format, delay));
+            pendingRetryCoroutines[index][slot] = StartCoroutine(RetryAfterBackoff(format, slot, delay));
         }
 
-        private IEnumerator RetryAfterBackoff(AdFormat format, float delay)
+        private IEnumerator RetryAfterBackoff(AdFormat format, int slot, float delay)
         {
             // Realtime rather than scaled: a paused game (timeScale 0) shouldn't stretch
             // a 2s backoff into something absurd. The coroutine belongs to this
@@ -1061,9 +1607,9 @@ namespace EasyAdMob
             // in OnDestroy along with everything else.
             yield return new WaitForSecondsRealtime(delay);
 
-            pendingRetryCoroutines[(int)format] = null;
+            pendingRetryCoroutines[(int)format][slot] = null;
 
-            Debug.Log($"[AdManager] Retrying {FormatSuffix(format)} load after {delay}s backoff.");
+            Debug.Log($"[AdManager] Retrying {FormatSuffix(format)} load (slot {slot}) after {delay}s backoff.");
 
             // Re-check the toggle: it is a serialized field and can be flipped by
             // another script while the game is running.
@@ -1074,14 +1620,22 @@ namespace EasyAdMob
 
             // RetryLoad, not RequestLoad: see its comment. Going through RequestLoad here
             // would rewind the backoff and make every retry 2s instead of escalating.
-            RetryLoad(format);
+            RetryLoad(format, slot);
         }
 
         private void StopAllRetries()
         {
             for (int i = 0; i < AdFormatCount; i++)
             {
-                pendingRetryCoroutines[i] = null;
+                if (pendingRetryCoroutines[i] == null)
+                {
+                    continue;
+                }
+
+                for (int slot = 0; slot < pendingRetryCoroutines[i].Length; slot++)
+                {
+                    pendingRetryCoroutines[i][slot] = null;
+                }
             }
 
             StopAllCoroutines();
@@ -1335,10 +1889,16 @@ namespace EasyAdMob
 
         private void OnDestroy()
         {
-            // Stop every timer owned by this component: the backoff retries here, plus
-            // whatever the simulated backend started on this same component. Leaving a
-            // retry running on a destroyed manager would resurrect a singleton that no
-            // longer exists.
+            // Stop every timer owned by this component: the preload expiry watchdog here,
+            // the backoff retries below it, plus whatever the simulated backend started on
+            // this same component. Leaving any of them running on a destroyed manager would
+            // resurrect a singleton that no longer exists.
+            if (preloadWatchdog != null)
+            {
+                StopCoroutine(preloadWatchdog);
+                preloadWatchdog = null;
+            }
+
             StopAllRetries();
 
             // Guarded because OnDestroy also runs when the component was never enabled
@@ -1361,6 +1921,15 @@ namespace EasyAdMob
         private sealed class FullscreenShowRequest
         {
             public AdFormat Format;
+
+            // Which ad slot of that format was shown. Always 0 off the rewarded
+            // preloading path (banner, interstitial and rewarded interstitial only ever
+            // have one ad, and the single-rewarded path only ever uses slot 0), which is
+            // why carrying it changes nothing for them - but close needs it, so that a
+            // preloaded rewarded ad reloads the slot it came from rather than whichever
+            // slot the chain happens to start at next time.
+            public int Slot;
+
             public Action OnRewardSuccess;
             public Action OnAdUnavailable;
             public bool RewardGranted;
@@ -1382,41 +1951,56 @@ namespace EasyAdMob
             // that callback is signalled.
             public abstract IEnumerator Initialize();
 
-            // Asks for an ad of this format for ONE specific ad unit id. The platform takes the
-            // id per request instead of owning its own copy, because AdManager is what
-            // knows which unit of a format's waterfall is being tried (see UnitsFor) -
-            // and which unit failed when a load comes back empty.
+            // Asks for an ad of this format for ONE specific ad unit id, into ONE specific slot.
+            // The platform takes the id per request instead of owning its own copy, because
+            // AdManager is what knows which unit of a format's waterfall is being tried (see
+            // UnitsFor) - and which unit failed when a load comes back empty. It likewise
+            // takes the slot per request: the slot is which ad OBJECT the request is about
+            // (banner, interstitial and rewarded interstitial always pass 0; rewarded passes
+            // one slot per unit while preloadAllRewardedUnits is on), and AdManager is the
+            // only component that knows it - so every implementation stores its ads per
+            // slot instead of in one field, and answers IsLoaded/CanShow/ShowFullscreen/
+            // DropSlot for the slot it is handed.
             //
             // generation is that request's generation (see AdManager.loadGeneration): the
             // platform has to hand it straight back on the load callbacks, which is the
             // only way AdManager can tell a fresh load's result from a superseded one. It
             // is a plain value, never platform state - the platform does not own the
             // counter, it only echoes the number it was given.
-            public abstract void RequestLoad(AdFormat format, string adUnitId, int generation);
+            public abstract void RequestLoad(AdFormat format, int slot, string adUnitId, int generation);
 
             // Loaded-but-not-necessarily-showable (the banner uses this; a loaded
             // banner stays "loaded" while hidden).
-            public abstract bool IsLoaded(AdFormat format);
+            public abstract bool IsLoaded(AdFormat format, int slot);
 
-            // Loaded AND showable right now.
-            public abstract bool CanShow(AdFormat format);
+            // Loaded AND showable right now, for this slot.
+            public abstract bool CanShow(AdFormat format, int slot);
 
             public abstract void ShowBanner();
             public abstract void HideBanner();
             public abstract void DestroyBanner();
 
-            // Starts showing a fullscreen ad. Implementations consume the ad object
-            // exactly like the real SDK does once Show() has been called.
-            public abstract void ShowFullscreen(AdFormat format);
+            // Starts showing a fullscreen ad out of this slot. Implementations consume the
+            // ad object exactly like the real SDK does once Show() has been called.
+            public abstract void ShowFullscreen(AdFormat format, int slot);
+
+            // Discards one slot's ad object without touching any other slot - called when
+            // that slot's ad has expired or before that slot is reloaded. The slot is
+            // released, not shown: no ad-event is raised, and no other slot's ad, timer or
+            // callback is affected.
+            public abstract void DropSlot(AdFormat format, int slot);
 
             // Release every native/SDK object without touching the managed callbacks.
             public abstract void TearDown();
 
-            // LOAD callbacks only: these two carry the generation of the request they answer,
-            // because a load is asynchronous and a second load can be issued while the
-            // first is still in flight, so "which result arrived last" says nothing about
-            // "which request is current". Everything the SDK fires for a specific ad
-            // OBJECT must NOT get a generation parameter, and deliberately does not:
+            // LOAD callbacks only: these two carry the slot and the generation of the
+            // request they answer, because a load is asynchronous and a second load can be
+            // issued while the first is still in flight, so "which result arrived last" says
+            // nothing about "which request is current", and with several slots live at once
+            // it says nothing about WHICH ONE either.
+            //
+            // Everything the SDK fires for a specific ad OBJECT must NOT get a generation
+            // parameter, and must NOT get a slot parameter either, and deliberately does not:
             //
             //   AdOpened / AdClosed / RewardEarned / ShowFailed
             //
@@ -1424,12 +2008,16 @@ namespace EasyAdMob
             // AttachFullscreenCallbacks), and that ad object is itself the identity -
             // there is no way for two of them to be in flight for the same request, and
             // the show/reward/close sequence always belongs to the ad that was actually
-            // shown. Adding a generation to them would compile, would look harmless, and
-            // would start dropping perfectly good show callbacks the moment a load was
-            // superseded. Do not "helpfully" add one.
-            public event Action<AdFormat, int> LoadSucceeded;
+            // shown. AdManager already knows which slot is on screen, because it recorded
+            // the slot it chose in activeShow when it handed the ad over, so a slot
+            // parameter on these four would be duplicate state that can go stale - and it
+            // would invite someone to filter these events on it the way the load callbacks
+            // are filtered on the generation. Adding either parameter would compile, would
+            // look harmless, and would start dropping perfectly good show callbacks. Do not
+            // "helpfully" add one.
+            public event Action<AdFormat, int, int> LoadSucceeded;
 
-            public event Action<AdFormat, int, string> LoadFailed;
+            public event Action<AdFormat, int, int, string> LoadFailed;
 
             public event Action<AdFormat> AdOpened;
             public event Action<AdFormat> AdClosed;
@@ -1443,9 +2031,9 @@ namespace EasyAdMob
             // Events may only be raised from the type that declares them, so the
             // implementations go through these one-line helpers instead of touching the
             // events directly.
-            protected void RaiseLoadSucceeded(AdFormat format, int generation) => LoadSucceeded?.Invoke(format, generation);
+            protected void RaiseLoadSucceeded(AdFormat format, int slot, int generation) => LoadSucceeded?.Invoke(format, slot, generation);
 
-            protected void RaiseLoadFailed(AdFormat format, int generation, string message) => LoadFailed?.Invoke(format, generation, message);
+            protected void RaiseLoadFailed(AdFormat format, int slot, int generation, string message) => LoadFailed?.Invoke(format, slot, generation, message);
 
             protected void RaiseAdOpened(AdFormat format) => AdOpened?.Invoke(format);
 
@@ -1486,9 +2074,26 @@ namespace EasyAdMob
             private readonly float failureRate;
             private readonly float duration;
 
-            private readonly bool[] loaded = new bool[AdFormatCount];
-            private readonly Coroutine[] pendingLoads = new Coroutine[AdFormatCount];
+            // One entry per slot, one map per format: a format can now hold several ads
+            // at once (rewarded does while preloadAllRewardedUnits is on), so "is it
+            // loaded" and "is a load already in flight" have to be answered per slot - a
+            // flat per-format array would let one slot's load clear another slot's ad.
+            // The other three formats only ever use slot 0, which lands in the same map as
+            // a key of 0 and behaves exactly as the old flat array did.
+            private readonly Dictionary<int, bool>[] loaded = CreateSlotMaps<bool>();
+            private readonly Dictionary<int, Coroutine>[] pendingLoads = CreateSlotMaps<Coroutine>();
             private Coroutine pendingShow;
+
+            private static Dictionary<int, T>[] CreateSlotMaps<T>()
+            {
+                Dictionary<int, T>[] maps = new Dictionary<int, T>[AdFormatCount];
+                for (int i = 0; i < AdFormatCount; i++)
+                {
+                    maps[i] = new Dictionary<int, T>();
+                }
+
+                return maps;
+            }
 
             public SimulatedAdPlatform(MonoBehaviour host, float loadDelay, float failureRate, float duration)
             {
@@ -1506,28 +2111,29 @@ namespace EasyAdMob
                 yield return null;
             }
 
-            public override void RequestLoad(AdFormat format, string adUnitId, int generation)
+            public override void RequestLoad(AdFormat format, int slot, string adUnitId, int generation)
             {
                 // Cancelling the old coroutine is what stops the previous attempt from
                 // ever reporting back; the generation it was told to echo is what would
                 // have stopped it if it had not been cancelled in time (a coroutine that
                 // is already past its last yield still runs to completion).
-                StopPendingLoad(format);
-                loaded[(int)format] = false;
+                StopPendingLoad(format, slot);
+                loaded[(int)format][slot] = false;
 
-                pendingLoads[(int)format] = host.StartCoroutine(SimulateLoad(format, adUnitId, generation));
+                pendingLoads[(int)format][slot] = host.StartCoroutine(SimulateLoad(format, slot, adUnitId, generation));
             }
 
-            private IEnumerator SimulateLoad(AdFormat format, string adUnitId, int generation)
+            private IEnumerator SimulateLoad(AdFormat format, int slot, string adUnitId, int generation)
             {
                 // The simulation stands in for one real request against one real ad unit
                 // id, and the waterfall can walk several of them for the same format in a
-                // row, so the log says which unit this attempt is standing in for.
-                Debug.Log($"[EasyAdMob] Editor simulation: requesting {FormatSuffix(format)} ad unit '{adUnitId}'.");
+                // row (or one request per unit when they are preloaded), so the log says
+                // which unit and which slot this attempt is standing in for.
+                Debug.Log($"[EasyAdMob] Editor simulation: requesting {FormatSuffix(format)} ad unit '{adUnitId}' (slot {slot}).");
 
                 yield return new WaitForSecondsRealtime(loadDelay);
 
-                pendingLoads[(int)format] = null;
+                pendingLoads[(int)format][slot] = null;
 
                 // Deterministic by default (rate 0), but a non-zero rate exercises the
                 // same failure path - and therefore the backoff retry - as a real
@@ -1535,7 +2141,7 @@ namespace EasyAdMob
                 if (failureRate > 0f && UnityEngine.Random.value < failureRate)
                 {
                     Debug.Log($"[EasyAdMob] Editor simulation: {FormatSuffix(format)} load forced to fail (failure rate {failureRate:P0}).");
-                    RaiseLoadFailed(format, generation, $"simulated load failure (failure rate {failureRate:P0}).");
+                    RaiseLoadFailed(format, slot, generation, $"simulated load failure (failure rate {failureRate:P0}).");
                     yield break;
                 }
 
@@ -1554,25 +2160,25 @@ namespace EasyAdMob
                 if (adUnitId != null && adUnitId.IndexOf(SimulatedFailureMarker, StringComparison.OrdinalIgnoreCase) >= 0)
                 {
                     Debug.Log($"[EasyAdMob] Editor simulation: {FormatSuffix(format)} ad unit '{adUnitId}' forced to fail (it contains the simulation failure marker '{SimulatedFailureMarker}').");
-                    RaiseLoadFailed(format, generation, "simulated load failure (unit contains the simulation failure marker).");
+                    RaiseLoadFailed(format, slot, generation, "simulated load failure (unit contains the simulation failure marker).");
                     yield break;
                 }
 
-                loaded[(int)format] = true;
-                Debug.Log($"[EasyAdMob] Editor simulation: {FormatSuffix(format)} ad loaded after {loadDelay:F2}s.");
-                RaiseLoadSucceeded(format, generation);
+                loaded[(int)format][slot] = true;
+                Debug.Log($"[EasyAdMob] Editor simulation: {FormatSuffix(format)} ad loaded after {loadDelay:F2}s (slot {slot}).");
+                RaiseLoadSucceeded(format, slot, generation);
             }
 
-            public override bool IsLoaded(AdFormat format)
+            public override bool IsLoaded(AdFormat format, int slot)
             {
-                return loaded[(int)format];
+                return loaded[(int)format].TryGetValue(slot, out bool isLoaded) && isLoaded;
             }
 
-            public override bool CanShow(AdFormat format)
+            public override bool CanShow(AdFormat format, int slot)
             {
                 // Same contract as the real SDK: an ad can only be shown once, from the
                 // moment it is loaded until the moment Show() consumes it.
-                return loaded[(int)format];
+                return IsLoaded(format, slot);
             }
 
             public override void ShowBanner()
@@ -1587,19 +2193,29 @@ namespace EasyAdMob
 
             public override void DestroyBanner()
             {
-                StopPendingLoad(AdFormat.Banner);
-                loaded[(int)AdFormat.Banner] = false;
+                // Banner only ever uses slot 0, which is why this is the only slot touched.
+                StopPendingLoad(AdFormat.Banner, 0);
+                loaded[(int)AdFormat.Banner][0] = false;
             }
 
-            public override void ShowFullscreen(AdFormat format)
+            public override void ShowFullscreen(AdFormat format, int slot)
             {
                 // Consume the ad, exactly like the real SDK dropping its reference the
                 // instant Show() is called.
-                loaded[(int)format] = false;
+                loaded[(int)format][slot] = false;
 
                 RaiseAdOpened(format);
 
                 pendingShow = host.StartCoroutine(SimulateFullscreen(format));
+            }
+
+            public override void DropSlot(AdFormat format, int slot)
+            {
+                // Expired, or about to be reloaded: whatever this slot was holding goes,
+                // and any load still in flight for it is stopped with it. Nothing here
+                // raises an event, and no other slot hears about it.
+                StopPendingLoad(format, slot);
+                loaded[(int)format][slot] = false;
             }
 
             private IEnumerator SimulateFullscreen(AdFormat format)
@@ -1620,8 +2236,15 @@ namespace EasyAdMob
             {
                 for (int i = 0; i < AdFormatCount; i++)
                 {
-                    StopPendingLoad((AdFormat)i);
-                    loaded[i] = false;
+                    // Every slot of every format, not just slot 0: a preloader can be
+                    // torn down with several rewarded ads in flight.
+                    foreach (int slot in new List<int>(pendingLoads[i].Keys))
+                    {
+                        StopPendingLoad((AdFormat)i, slot);
+                    }
+
+                    pendingLoads[i].Clear();
+                    loaded[i].Clear();
                 }
 
                 if (pendingShow != null)
@@ -1631,17 +2254,16 @@ namespace EasyAdMob
                 }
             }
 
-            private void StopPendingLoad(AdFormat format)
+            private void StopPendingLoad(AdFormat format, int slot)
             {
                 int index = (int)format;
-                Coroutine routine = pendingLoads[index];
-                if (routine == null)
+                if (!pendingLoads[index].TryGetValue(slot, out Coroutine routine) || routine == null)
                 {
                     return;
                 }
 
                 host.StopCoroutine(routine);
-                pendingLoads[index] = null;
+                pendingLoads[index][slot] = null;
             }
         }
 #endif
@@ -1664,11 +2286,21 @@ namespace EasyAdMob
             // state - where a banner sits is a layout concern, not an ad-unit concern.
             private readonly AdPosition bannerPosition;
 
-            private BannerView bannerView;
-            private bool bannerLoaded;
-            private InterstitialAd interstitialAd;
-            private RewardedAd rewardedAd;
-            private RewardedInterstitialAd rewardedInterstitialAd;
+            // One ad object per slot, in a map keyed by the slot the request named.
+            // Banner, interstitial and rewarded interstitial are only ever asked for slot
+            // 0, so their maps hold a single entry and behave exactly like the single
+            // field they replace. Rewarded holds one entry per unit while
+            // preloadAllRewardedUnits is on, which is the whole point of the seam change:
+            // several of these ads can be alive at the same time, each with its own
+            // callbacks, and none of them may overwrite another.
+            //
+            // The banner's "loaded" flag travelled beside the view for the same reason -
+            // a BannerView exists from construction, and only a loaded one can be shown.
+            private readonly Dictionary<int, BannerView> bannerViews = new Dictionary<int, BannerView>();
+            private readonly Dictionary<int, bool> bannerLoaded = new Dictionary<int, bool>();
+            private readonly Dictionary<int, InterstitialAd> interstitialAds = new Dictionary<int, InterstitialAd>();
+            private readonly Dictionary<int, RewardedAd> rewardedAds = new Dictionary<int, RewardedAd>();
+            private readonly Dictionary<int, RewardedInterstitialAd> rewardedInterstitialAds = new Dictionary<int, RewardedInterstitialAd>();
 
             public GoogleMobileAdsAdPlatform(AdPosition bannerPosition)
             {
@@ -1685,110 +2317,114 @@ namespace EasyAdMob
                 yield return new WaitUntil(() => initialized);
             }
 
-            public override void RequestLoad(AdFormat format, string adUnitId, int generation)
+            public override void RequestLoad(AdFormat format, int slot, string adUnitId, int generation)
             {
                 switch (format)
                 {
                     case AdFormat.Banner:
-                        LoadBanner(adUnitId, generation);
+                        LoadBanner(slot, adUnitId, generation);
                         break;
                     case AdFormat.Interstitial:
-                        LoadInterstitial(adUnitId, generation);
+                        LoadInterstitial(slot, adUnitId, generation);
                         break;
                     case AdFormat.Rewarded:
-                        LoadRewarded(adUnitId, generation);
+                        LoadRewarded(slot, adUnitId, generation);
                         break;
                     default:
-                        LoadRewardedInterstitial(adUnitId, generation);
+                        LoadRewardedInterstitial(slot, adUnitId, generation);
                         break;
                 }
             }
 
-            private void LoadBanner(string adUnitId, int generation)
+            private void LoadBanner(int slot, string adUnitId, int generation)
             {
                 // A reload always rebuilds the BannerView from scratch, so a stale view
                 // can never linger behind a failed attempt.
-                DestroyBanner();
+                DestroyBannerSlot(slot);
 
                 int deviceWidth = MobileAds.Utils.GetDeviceSafeWidth();
 
                 AdSize adSize =
                     AdSize.GetCurrentOrientationAnchoredAdaptiveBannerAdSizeWithWidth(deviceWidth);
 
-                bannerView = new BannerView(
+                BannerView view = new BannerView(
                     adUnitId,
                     adSize,
                     bannerPosition
                 );
 
-                bannerView.OnBannerAdLoaded += () =>
+                bannerViews[slot] = view;
+                bannerLoaded[slot] = false;
+
+                view.OnBannerAdLoaded += () =>
                 {
-                    bannerLoaded = true;
-                    RaiseLoadSucceeded(AdFormat.Banner, generation);
+                    bannerLoaded[slot] = true;
+                    RaiseLoadSucceeded(AdFormat.Banner, slot, generation);
                 };
 
-                bannerView.OnBannerAdLoadFailed += (LoadAdError error) =>
+                view.OnBannerAdLoadFailed += (LoadAdError error) =>
                 {
-                    bannerLoaded = false;
-                    RaiseLoadFailed(AdFormat.Banner, generation, error?.GetMessage() ?? "unknown error");
+                    bannerLoaded[slot] = false;
+                    RaiseLoadFailed(AdFormat.Banner, slot, generation, error?.GetMessage() ?? "unknown error");
                 };
 
-                bannerView.LoadAd(new AdRequest());
+                view.LoadAd(new AdRequest());
             }
 
-            // Each of these carries the generation it was issued with through to the
-            // callback, so AdManager can throw away the result of a load that a newer
-            // request has already superseded. Note that this guards only the LOAD
+            // Each of these carries the slot and the generation it was issued with through
+            // to the callback, so AdManager can throw away the result of a load that a
+            // newer request has already superseded, and can tell one preloaded unit's
+            // result from another's. Note that this guards only the LOAD
             // callback: the show/close/reward callbacks are attached to the loaded ad
-            // object itself further down and are deliberately generation-free.
-            private void LoadInterstitial(string adUnitId, int generation)
+            // object itself further down and are deliberately generation-free and slot-free.
+            private void LoadInterstitial(int slot, string adUnitId, int generation)
             {
                 InterstitialAd.Load(adUnitId, new AdRequest(), (InterstitialAd ad, LoadAdError error) =>
                 {
                     if (error != null || ad == null)
                     {
-                        interstitialAd = null;
-                        RaiseLoadFailed(AdFormat.Interstitial, generation, error?.GetMessage() ?? "unknown error");
+                        interstitialAds.Remove(slot);
+                        RaiseLoadFailed(AdFormat.Interstitial, slot, generation, error?.GetMessage() ?? "unknown error");
                         return;
                     }
 
-                    interstitialAd = ad;
+                    interstitialAds[slot] = ad;
                     AttachFullscreenCallbacks(ad, AdFormat.Interstitial);
-                    RaiseLoadSucceeded(AdFormat.Interstitial, generation);
+                    RaiseLoadSucceeded(AdFormat.Interstitial, slot, generation);
                 });
             }
 
-            private void LoadRewarded(string adUnitId, int generation)
+            private void LoadRewarded(int slot, string adUnitId, int generation)
             {
                 RewardedAd.Load(adUnitId, new AdRequest(), (RewardedAd ad, LoadAdError error) =>
                 {
                     if (error != null || ad == null)
                     {
-                        rewardedAd = null;
-                        RaiseLoadFailed(AdFormat.Rewarded, generation, error?.GetMessage() ?? "unknown error");
+                        rewardedAds.Remove(slot);
+                        RaiseLoadFailed(AdFormat.Rewarded, slot, generation, error?.GetMessage() ?? "unknown error");
                         return;
                     }
 
-                    rewardedAd = ad;
+                    rewardedAds[slot] = ad;
                     AttachFullscreenCallbacks(ad, AdFormat.Rewarded);
-                    RaiseLoadSucceeded(AdFormat.Rewarded, generation);
+                    RaiseLoadSucceeded(AdFormat.Rewarded, slot, generation);
                 });
             }
 
-            private void LoadRewardedInterstitial(string adUnitId, int generation)
+            private void LoadRewardedInterstitial(int slot, string adUnitId, int generation)
             {
                 RewardedInterstitialAd.Load(adUnitId, new AdRequest(), (RewardedInterstitialAd ad, LoadAdError error) =>
                 {
                     if (error != null || ad == null)
                     {
-                        rewardedInterstitialAd = null;
-                        RaiseLoadFailed(AdFormat.RewardedInterstitial, generation, error?.GetMessage() ?? "unknown error");
+                        rewardedInterstitialAds.Remove(slot);
+                        RaiseLoadFailed(AdFormat.RewardedInterstitial, slot, generation, error?.GetMessage() ?? "unknown error");
                         return;
                     }
 
-                    rewardedInterstitialAd = ad;
+                    rewardedInterstitialAds[slot] = ad;
                     AttachFullscreenCallbacks(ad, AdFormat.RewardedInterstitial);
-                    RaiseLoadSucceeded(AdFormat.RewardedInterstitial, generation);
+                    RaiseLoadSucceeded(AdFormat.RewardedInterstitial, slot, generation);
                 });
             }
 
@@ -1818,96 +2454,185 @@ namespace EasyAdMob
                     RaiseShowFailed(format, error?.GetMessage() ?? "unknown error");
             }
 
-            public override bool IsLoaded(AdFormat format)
+            public override bool IsLoaded(AdFormat format, int slot)
             {
                 switch (format)
                 {
                     case AdFormat.Banner:
-                        return bannerView != null && bannerLoaded;
+                        return bannerViews.TryGetValue(slot, out BannerView bannerView)
+                            && bannerView != null
+                            && bannerLoaded.TryGetValue(slot, out bool bannerIsLoaded)
+                            && bannerIsLoaded;
                     case AdFormat.Interstitial:
-                        return interstitialAd != null;
+                        return interstitialAds.TryGetValue(slot, out InterstitialAd interstitial) && interstitial != null;
                     case AdFormat.Rewarded:
-                        return rewardedAd != null;
+                        return rewardedAds.TryGetValue(slot, out RewardedAd rewarded) && rewarded != null;
                     default:
-                        return rewardedInterstitialAd != null;
+                        return rewardedInterstitialAds.TryGetValue(slot, out RewardedInterstitialAd rewardedInterstitial)
+                            && rewardedInterstitial != null;
                 }
             }
 
-            public override bool CanShow(AdFormat format)
+            public override bool CanShow(AdFormat format, int slot)
             {
                 switch (format)
                 {
                     case AdFormat.Banner:
-                        return IsLoaded(AdFormat.Banner);
+                        return IsLoaded(AdFormat.Banner, slot);
                     case AdFormat.Interstitial:
-                        return interstitialAd != null && interstitialAd.CanShowAd();
+                        return interstitialAds.TryGetValue(slot, out InterstitialAd interstitial)
+                            && interstitial != null
+                            && interstitial.CanShowAd();
                     case AdFormat.Rewarded:
-                        return rewardedAd != null && rewardedAd.CanShowAd();
+                        return rewardedAds.TryGetValue(slot, out RewardedAd rewarded)
+                            && rewarded != null
+                            && rewarded.CanShowAd();
                     default:
-                        return rewardedInterstitialAd != null && rewardedInterstitialAd.CanShowAd();
+                        return rewardedInterstitialAds.TryGetValue(slot, out RewardedInterstitialAd rewardedInterstitial)
+                            && rewardedInterstitial != null
+                            && rewardedInterstitial.CanShowAd();
                 }
             }
 
             public override void ShowBanner()
             {
-                bannerView?.Show();
+                if (bannerViews.TryGetValue(0, out BannerView bannerView))
+                {
+                    bannerView?.Show();
+                }
             }
 
             public override void HideBanner()
             {
-                bannerView?.Hide();
+                if (bannerViews.TryGetValue(0, out BannerView bannerView))
+                {
+                    bannerView?.Hide();
+                }
             }
 
             public override void DestroyBanner()
             {
-                if (bannerView != null)
+                // Banner only ever uses slot 0.
+                DestroyBannerSlot(0);
+            }
+
+            private void DestroyBannerSlot(int slot)
+            {
+                if (bannerViews.TryGetValue(slot, out BannerView bannerView) && bannerView != null)
                 {
                     bannerView.Destroy();
-                    bannerView = null;
-                    bannerLoaded = false;
+                    bannerViews.Remove(slot);
+                    bannerLoaded.Remove(slot);
                 }
             }
 
-            public override void ShowFullscreen(AdFormat format)
+            public override void ShowFullscreen(AdFormat format, int slot)
             {
                 switch (format)
                 {
                     case AdFormat.Interstitial:
-                        interstitialAd.Show();
-                        interstitialAd = null;
+                        if (interstitialAds.TryGetValue(slot, out InterstitialAd interstitial) && interstitial != null)
+                        {
+                            interstitial.Show();
+                        }
+
+                        interstitialAds.Remove(slot);
                         break;
 
                     case AdFormat.Rewarded:
-                        rewardedAd.Show((Reward reward) =>
+                        if (rewardedAds.TryGetValue(slot, out RewardedAd rewarded) && rewarded != null)
                         {
-                            Debug.Log($"[AdManager] Reward earned: {reward.Type}");
-                            RaiseRewardEarned(AdFormat.Rewarded);
-                        });
-                        rewardedAd = null;
+                            rewarded.Show((Reward reward) =>
+                            {
+                                Debug.Log($"[AdManager] Reward earned: {reward.Type}");
+                                RaiseRewardEarned(AdFormat.Rewarded);
+                            });
+                        }
+
+                        rewardedAds.Remove(slot);
                         break;
 
                     case AdFormat.RewardedInterstitial:
-                        rewardedInterstitialAd.Show((Reward reward) =>
+                        if (rewardedInterstitialAds.TryGetValue(slot, out RewardedInterstitialAd rewardedInterstitial)
+                            && rewardedInterstitial != null)
                         {
-                            RaiseRewardEarned(AdFormat.RewardedInterstitial);
-                        });
-                        rewardedInterstitialAd = null;
+                            rewardedInterstitial.Show((Reward reward) =>
+                            {
+                                RaiseRewardEarned(AdFormat.RewardedInterstitial);
+                            });
+                        }
+
+                        rewardedInterstitialAds.Remove(slot);
+                        break;
+                }
+            }
+
+            public override void DropSlot(AdFormat format, int slot)
+            {
+                switch (format)
+                {
+                    case AdFormat.Banner:
+                        DestroyBannerSlot(slot);
+                        break;
+                    case AdFormat.Interstitial:
+                        if (interstitialAds.TryGetValue(slot, out InterstitialAd interstitial))
+                        {
+                            interstitial?.Destroy();
+                            interstitialAds.Remove(slot);
+                        }
+
+                        break;
+                    case AdFormat.Rewarded:
+                        if (rewardedAds.TryGetValue(slot, out RewardedAd rewarded))
+                        {
+                            rewarded?.Destroy();
+                            rewardedAds.Remove(slot);
+                        }
+
+                        break;
+                    default:
+                        if (rewardedInterstitialAds.TryGetValue(slot, out RewardedInterstitialAd rewardedInterstitial))
+                        {
+                            rewardedInterstitial?.Destroy();
+                            rewardedInterstitialAds.Remove(slot);
+                        }
+
                         break;
                 }
             }
 
             public override void TearDown()
             {
-                DestroyBanner();
+                // Every slot of every format, not just slot 0: a preloader can be torn down
+                // with several rewarded ads alive at once.
+                foreach (KeyValuePair<int, BannerView> entry in bannerViews)
+                {
+                    entry.Value?.Destroy();
+                }
 
-                rewardedAd?.Destroy();
-                rewardedAd = null;
+                bannerViews.Clear();
+                bannerLoaded.Clear();
 
-                interstitialAd?.Destroy();
-                interstitialAd = null;
+                foreach (KeyValuePair<int, InterstitialAd> entry in interstitialAds)
+                {
+                    entry.Value?.Destroy();
+                }
 
-                rewardedInterstitialAd?.Destroy();
-                rewardedInterstitialAd = null;
+                interstitialAds.Clear();
+
+                foreach (KeyValuePair<int, RewardedAd> entry in rewardedAds)
+                {
+                    entry.Value?.Destroy();
+                }
+
+                rewardedAds.Clear();
+
+                foreach (KeyValuePair<int, RewardedInterstitialAd> entry in rewardedInterstitialAds)
+                {
+                    entry.Value?.Destroy();
+                }
+
+                rewardedInterstitialAds.Clear();
             }
         }
 #endif
@@ -1929,18 +2654,18 @@ namespace EasyAdMob
                 yield break;
             }
 
-            // Still a no-op: with no SDK there is nothing to load, whatever unit id or generation
-            // the request happens to carry.
-            public override void RequestLoad(AdFormat format, string adUnitId, int generation)
+            // Still a no-op: with no SDK there is nothing to load, whatever unit id, slot or
+            // generation the request happens to carry.
+            public override void RequestLoad(AdFormat format, int slot, string adUnitId, int generation)
             {
             }
 
-            public override bool IsLoaded(AdFormat format)
+            public override bool IsLoaded(AdFormat format, int slot)
             {
                 return false;
             }
 
-            public override bool CanShow(AdFormat format)
+            public override bool CanShow(AdFormat format, int slot)
             {
                 return false;
             }
@@ -1957,7 +2682,11 @@ namespace EasyAdMob
             {
             }
 
-            public override void ShowFullscreen(AdFormat format)
+            public override void ShowFullscreen(AdFormat format, int slot)
+            {
+            }
+
+            public override void DropSlot(AdFormat format, int slot)
             {
             }
 

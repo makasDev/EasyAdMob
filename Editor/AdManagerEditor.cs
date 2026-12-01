@@ -8,11 +8,12 @@ using UnityEngine;
 namespace EasyAdMob.Editor
 {
     /// <summary>
-    /// Inspector for <see cref="AdManager"/>. Every row is drawn by hand — no
-    /// <c>DrawDefaultInspector</c> — because the rows that need conditional treatment sit in
+    /// Inspector for <see cref="AdManager"/>. Every row is drawn by hand - no
+    /// <c>DrawDefaultInspector</c> - because the rows that need conditional treatment sit in
     /// the middle of the component's own ordering, and because a field the runtime is *not*
-    /// using right now (a single ad unit id while that format's waterfall is switched on) has
-    /// to be visibly greyed out rather than just omitted.
+    /// using right now (a single ad unit id while that format's waterfall is switched on, or
+    /// while every unit is being preloaded) has to be visibly greyed out rather than just
+    /// omitted.
     ///
     /// All data access goes through <see cref="SerializedProperty"/>; no field of AdManager is
     /// read or written directly, and the field definitions stay in Runtime/AdManager.cs. Every
@@ -44,10 +45,19 @@ namespace EasyAdMob.Editor
         private const string UseInterstitialWaterfallPropertyName = "useInterstitialWaterfall";
         private const string InterstitialChainPropertyName = "interstitialAdUnitIds";
 
-        // Rewarded (no load toggle: this format has always been loaded unconditionally)
+        // Rewarded
         private const string RewardedAdUnitIdPropertyName = "rewardedAdUnitId";
         private const string UseRewardedWaterfallPropertyName = "useRewardedWaterfall";
         private const string RewardedChainPropertyName = "rewardedAdUnitIds";
+
+        // Rewarded, preloading mode: off by default, and when off the format behaves exactly
+        // as it always did (the two rows below are the only difference).
+        private const string PreloadAllRewardedUnitsPropertyName = "preloadAllRewardedUnits";
+        private const string RewardedAdExpirySecondsPropertyName = "rewardedAdExpirySeconds";
+
+        // Rewarded retry/expiry tuning, drawn under their own "Retry & Expiry" header.
+        private const string RewardedRetryMaxBackoffSecondsPropertyName = "rewardedRetryMaxBackoffSeconds";
+        private const string RewardedGiveUpAfterFailuresPropertyName = "rewardedGiveUpAfterFailures";
 
         // Rewarded interstitial
         private const string RewardedInterstitialAdUnitIdPropertyName = "rewardedInterstitialAdUnitId";
@@ -75,6 +85,33 @@ namespace EasyAdMob.Editor
             "Ad units are requested top to bottom; a lower entry is only requested when the one above it failed to load; " +
             "every new attempt starts from the unit that last filled. Blank entries are allowed and skipped.";
 
+        // Drawn under the rewarded chain while preloading is on: each unit is a load of its own
+        // there, so one dry unit is not the others' problem.
+        private const string RewardedPreloadChainNote =
+            "With 'Preload All Rewarded Units' on, every unit is its own load with its own retry, so a unit that " +
+            "never fills never blocks the rest of the list.";
+
+        // What the preloading mode does, stated plainly under its own checkbox.
+        private const string RewardedPreloadExplanation =
+            "Every unit in the list above loads at start-up and is kept warm. A tap shows the FIRST unit in the " +
+            "list that is ready, so your highest-floor unit gets the impression whenever it can fill, and " +
+            "IsRewardedAdReady() is true as soon as ANY unit is ready.\n" +
+            "A unit that fails keeps retrying on its own, independently, so one dead unit never blocks the others. " +
+            "After a watched ad, only the unit that was used reloads - the unused ones are left alone until they " +
+            "expire and refresh themselves. Off, this whole block is inert and the format behaves exactly as before.";
+
+        // Drawn under the expiry field, which only exists while preloading is on.
+        private const string RewardedExpiryExplanation =
+            "How long a loaded ad stays showable before it refreshes itself. Ads are only good for about an hour, " +
+            "so a unit whose ad has been sitting ready longer than this quietly reloads itself - that one unit, and " +
+            "nothing else.";
+
+        // Drawn once under the retry/expiry knobs.
+        private const string RetryLadderExplanation =
+            "A rewarded unit that fails to load retries on its own: 2s, 5s, 15s, 60s, then the delay doubles up to " +
+            "'Rewarded Retry Max Backoff Seconds' (900 by default). 'Give Up After Failures' = 0 means never give up; " +
+            "any higher number stops retrying that unit entirely once it has failed that many times in a row.";
+
         // Everything this editor draws. A serialized property on AdManager that is not in here
         // and not in IntentionallyHiddenPropertyNames is reported by the safety net below.
         private static readonly HashSet<string> DrawnPropertyNames = new HashSet<string>
@@ -96,6 +133,10 @@ namespace EasyAdMob.Editor
             RewardedAdUnitIdPropertyName,
             UseRewardedWaterfallPropertyName,
             RewardedChainPropertyName,
+            PreloadAllRewardedUnitsPropertyName,
+            RewardedAdExpirySecondsPropertyName,
+            RewardedRetryMaxBackoffSecondsPropertyName,
+            RewardedGiveUpAfterFailuresPropertyName,
 
             // Rewarded interstitial
             RewardedInterstitialAdUnitIdPropertyName,
@@ -165,14 +206,10 @@ namespace EasyAdMob.Editor
                 chainHeader: InterstitialChainHeader,
                 extraUnitRowPropertyName: null);
 
-            DrawAdFormatSection(
-                header: "Rewarded Settings",
-                unitIdPropertyName: RewardedAdUnitIdPropertyName,
-                loadTogglePropertyName: null, // rewarded has no load toggle, it is always loaded
-                useWaterfallPropertyName: UseRewardedWaterfallPropertyName,
-                chainPropertyName: RewardedChainPropertyName,
-                chainHeader: RewardedChainHeader,
-                extraUnitRowPropertyName: null);
+            // Rewarded is not routed through DrawAdFormatSection: it carries the extra
+            // preloading mode, and that mode greys the same two rows the waterfall checkbox
+            // does (and reveals the same chain).
+            DrawRewardedSection();
 
             DrawAdFormatSection(
                 header: "Rewarded Interstitial Settings",
@@ -184,6 +221,7 @@ namespace EasyAdMob.Editor
                 extraUnitRowPropertyName: null);
 
             DrawConsentSection();
+            DrawRetryAndExpirySection();
             DrawSimulationSection();
 
             WarnAboutUnhandledProperties();
@@ -254,7 +292,76 @@ namespace EasyAdMob.Editor
 
             if (usingWaterfall)
             {
-                DrawAdUnitChain(chainHeader, chainPropertyName);
+                DrawAdUnitChain(chainHeader, chainPropertyName, null);
+            }
+        }
+
+        /// <summary>
+        /// The rewarded block, in drawing order: the single unit id, the waterfall checkbox,
+        /// the chain (revealed by either that checkbox or the preloading one), the preloading
+        /// checkbox itself, and - only while it is on - the expiry row and its two notes.
+        /// </summary>
+        private void DrawRewardedSection()
+        {
+            EditorGUILayout.Space(4);
+            EditorGUILayout.LabelField("Rewarded Settings", EditorStyles.boldLabel);
+
+            SerializedProperty useWaterfall = serializedObject.FindProperty(UseRewardedWaterfallPropertyName);
+            SerializedProperty preloadAll = serializedObject.FindProperty(PreloadAllRewardedUnitsPropertyName);
+
+            // Both readings fall back to false when the field is missing, so a renamed bool can
+            // never strand a row greyed out with no way back.
+            bool usingWaterfall = useWaterfall != null && useWaterfall.boolValue;
+            bool preloading = preloadAll != null && preloadAll.boolValue;
+
+            // Greyed by either mode: with the waterfall on the runtime walks the chain, and
+            // with preloading on it keeps every unit in that chain warm. Either way this id is
+            // not what a request asks for, but it is still shown and still saved.
+            SerializedProperty unitId = serializedObject.FindProperty(RewardedAdUnitIdPropertyName);
+            if (unitId != null)
+            {
+                EditorGUI.BeginDisabledGroup(usingWaterfall || preloading);
+                EditorGUILayout.PropertyField(unitId);
+                EditorGUI.EndDisabledGroup();
+            }
+
+            if (useWaterfall != null)
+            {
+                // Greyed only while preloading is on: preloading has already decided that the
+                // chain is what is used, so this checkbox has nothing left to choose.
+                EditorGUI.BeginDisabledGroup(preloading);
+                EditorGUILayout.PropertyField(useWaterfall);
+                EditorGUI.EndDisabledGroup();
+            }
+
+            // Either checkbox reveals the same chain.
+            if (usingWaterfall || preloading)
+            {
+                DrawAdUnitChain(
+                    RewardedChainHeader,
+                    RewardedChainPropertyName,
+                    preloading ? RewardedPreloadChainNote : null);
+            }
+
+            // The reveal checkbox itself, always drawn (never greyed) so the mode stays
+            // reachable in both directions.
+            if (preloadAll != null)
+            {
+                EditorGUILayout.PropertyField(preloadAll);
+            }
+
+            if (!preloading)
+            {
+                return;
+            }
+
+            EditorGUILayout.HelpBox(RewardedPreloadExplanation, MessageType.Info);
+
+            SerializedProperty expiry = serializedObject.FindProperty(RewardedAdExpirySecondsPropertyName);
+            if (expiry != null)
+            {
+                EditorGUILayout.PropertyField(expiry);
+                EditorGUILayout.HelpBox(RewardedExpiryExplanation, MessageType.Info);
             }
         }
 
@@ -264,6 +371,22 @@ namespace EasyAdMob.Editor
             EditorGUILayout.LabelField("Privacy & Consent", EditorStyles.boldLabel);
 
             DrawOptionalRow(UseConsentFormPropertyName);
+        }
+
+        /// <summary>
+        /// The rewarded retry ladder's two knobs, plus the one-line summary of what the ladder
+        /// does. These rows only ever did anything to the rewarded format, which is the only
+        /// one that can hold several units at once.
+        /// </summary>
+        private void DrawRetryAndExpirySection()
+        {
+            EditorGUILayout.Space(4);
+            EditorGUILayout.LabelField("Retry & Expiry", EditorStyles.boldLabel);
+
+            DrawOptionalRow(RewardedRetryMaxBackoffSecondsPropertyName);
+            DrawOptionalRow(RewardedGiveUpAfterFailuresPropertyName);
+
+            EditorGUILayout.HelpBox(RetryLadderExplanation, MessageType.Info);
         }
 
         private void DrawSimulationSection()
@@ -307,7 +430,11 @@ namespace EasyAdMob.Editor
         /// the list *is* the order the runtime requests in, so a plain "Size / Element 0"
         /// array cannot express it.
         /// </summary>
-        private void DrawAdUnitChain(string chainHeader, string chainPropertyName)
+        /// <param name="additionalExplanation">
+        /// Appended to the standard waterfall note, for the one case whose semantics differ
+        /// (the rewarded chain while every unit is being preloaded).
+        /// </param>
+        private void DrawAdUnitChain(string chainHeader, string chainPropertyName, string additionalExplanation)
         {
             SerializedProperty property = serializedObject.FindProperty(chainPropertyName);
 
@@ -326,7 +453,11 @@ namespace EasyAdMob.Editor
                 return;
             }
 
-            EditorGUILayout.HelpBox(WaterfallExplanation, MessageType.Info);
+            EditorGUILayout.HelpBox(
+                additionalExplanation == null
+                    ? WaterfallExplanation
+                    : WaterfallExplanation + " " + additionalExplanation,
+                MessageType.Info);
 
             if (targets.Length > 1)
             {
@@ -464,8 +595,8 @@ namespace EasyAdMob.Editor
             Debug.LogWarning(
                 "[EasyAdMob] AdManagerEditor: AdManager has serialized field(s) this inspector does not draw: "
                 + string.Join(", ", missing.ToArray())
-                + ". They are still saved and still used by the runtime; draw them in Editor/AdManagerEditor.cs, " +
-                  "or add their names to IntentionallyHiddenPropertyNames there if they are meant to stay hidden.");
+                + ". They are still saved and still used by the runtime; draw them in Editor/AdManagerEditor.cs, "
+                + "or add their names to IntentionallyHiddenPropertyNames there if they are meant to stay hidden.");
         }
     }
 }
